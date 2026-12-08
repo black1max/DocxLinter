@@ -43,6 +43,7 @@ public sealed class AuditLogRecord
     public int ValidationErrorCount { get; set; }
     public List<AppliedFixRecord> AppliedFixes { get; set; } = [];
     public List<FigureMapEntry> FigureNumberMappings { get; set; } = [];
+    public List<FigureMapEntry> TableNumberMappings { get; set; } = [];
 }
 
 public sealed class WriteResult

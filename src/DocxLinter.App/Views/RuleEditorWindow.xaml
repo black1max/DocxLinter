@@ -1,0 +1,162 @@
+<Window x:Class="DocxLinter.App.Views.RuleEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ルール詳細設定エディタ - DocxLinter"
+        Icon="pack://application:,,,/Assets/app.ico"
+        Width="780" Height="620"
+        MinWidth="660" MinHeight="500"
+        WindowStartupLocation="CenterOwner"
+        FontFamily="Yu Gothic UI, Meiryo UI, Segoe UI"
+        Background="#F8FAFC">
+    <DockPanel Margin="12">
+        <!-- Bottom Action Bar -->
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+            <Button DockPanel.Dock="Left" Content="JSONファイルに別名保存..." Click="SaveJsonButton_Click" />
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="この設定を適用" Style="{StaticResource PrimaryButtonStyle}" Click="ApplyButton_Click" MinWidth="120" />
+                <Button Content="キャンセル" Click="CancelButton_Click" MinWidth="90" Margin="6,0,0,0" />
+            </StackPanel>
+        </DockPanel>
+
+        <TabControl Background="#FFFFFF" BorderBrush="#CBD5E1">
+            <!-- Tab 1: 基本・解析範囲 -->
+            <TabItem Header="基本・解析範囲">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <TextBlock Text="プロファイル名" FontWeight="SemiBold" Margin="0,0,0,4" />
+                        <TextBox Text="{Binding Profile.ProfileName, UpdateSourceTrigger=PropertyChanged}" Padding="6,4" Margin="0,0,0,14" />
+
+                        <TextBlock Text="解析対象範囲・保護設定" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,8" />
+                        <CheckBox Content="表 (Table) 内の段落の書式チェックを除外する" IsChecked="{Binding Profile.Options.IgnoreTables}" Margin="0,4" />
+                        <CheckBox Content="ヘッダー / フッター領域を除外する" IsChecked="{Binding Profile.Options.IgnoreHeadersAndFooters}" Margin="0,4" />
+                        <CheckBox Content="テキストボックス内の段落を除外する" IsChecked="{Binding Profile.Options.IgnoreTextBoxes}" Margin="0,4" />
+                        <CheckBox Content="図を含む段落に本文用の字下げルールを適用しない (保護)" IsChecked="{Binding Profile.Options.ProtectParagraphsWithDrawingsFromBodyIndent}" Margin="0,4" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 2: インデント・段落 -->
+            <TabItem Header="インデント・段落 (IND/PAR)">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <TextBlock Text="擬似インデント・単位統一 (IND-01 〜 IND-04)" FontWeight="SemiBold" FontSize="13.5" Margin="0,0,0,8" />
+                        <CheckBox Content="行頭スペース/タブによる擬似インデントを検出・変換 (IND-01)" IsChecked="{Binding Profile.Rules.PseudoIndent.Enabled}" Margin="0,3" />
+                        <CheckBox Content="IND-01 を自動修正対象にする" IsChecked="{Binding Profile.Rules.PseudoIndent.AutoFix}" Margin="20,2,0,6" />
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,10">
+                            <TextBlock Text="変換先の字下げ (100 = 1字):" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBox Width="80" Text="{Binding Profile.Rules.PseudoIndent.ConvertToFirstLineChars}" Padding="4,2" />
+                        </StackPanel>
+
+                        <Separator Margin="0,6" />
+                        <TextBlock Text="章・節・項連動の階段インデント (IND-05)" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,8" />
+                        <CheckBox Content="直前の見出しレベルに応じて本文の左インデントを段階調整する" IsChecked="{Binding Profile.Rules.HierarchicalBody.Enabled}" Margin="0,3" />
+                        <CheckBox Content="専用スタイル (BodyLevel1〜4) を自動作成・割り当てする" IsChecked="{Binding Profile.Rules.HierarchicalBody.UseDedicatedBodyStyles}" Margin="20,2,0,6" />
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,10">
+                            <TextBlock Text="1階層ごとの左インデント増分 (100=1字):" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBox Width="70" Text="{Binding Profile.Rules.HierarchicalBody.StepLeftCharsPerLevel}" Padding="4,2" Margin="0,0,14,0" />
+                            <TextBlock Text="最大対象見出しレベル:" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBox Width="50" Text="{Binding Profile.Rules.HierarchicalBody.MaxHeadingLevelForIndent}" Padding="4,2" />
+                        </StackPanel>
+
+                        <Separator Margin="0,6" />
+                        <TextBlock Text="空行・改行・分離防止 (PAR-01 〜 PAR-03)" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,8" />
+                        <CheckBox Content="余白調整のための連続空行を検出・削除 (PAR-01)" IsChecked="{Binding Profile.Rules.EmptyParagraphs.Enabled}" Margin="0,3" />
+                        <StackPanel Orientation="Horizontal" Margin="20,2,0,6">
+                            <TextBlock Text="連続空行の許容上限:" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBox Width="50" Text="{Binding Profile.Rules.EmptyParagraphs.MaxConsecutiveAllowed}" Padding="4,2" Margin="0,0,14,0" />
+                            <TextBlock Text="代替段落後間隔 (twips):" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBox Width="65" Text="{Binding Profile.Rules.EmptyParagraphs.ReplacementSpacingAfterTwips}" Padding="4,2" />
+                        </StackPanel>
+                        <CheckBox Content="強制改行 (Shift+Enter) の誤用を段落分割 (PAR-02 自動修正)" IsChecked="{Binding Profile.Rules.ParagraphCleanup.AutoFixSoftLineBreaks}" Margin="0,3" />
+                        <CheckBox Content="見出しスタイルに keepNext を自動付与 (PAR-03)" IsChecked="{Binding Profile.Rules.ParagraphCleanup.AutoFixHeadingKeepNext}" Margin="0,3" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 3: スタイル・見出し -->
+            <TabItem Header="スタイル・見出し (STY/STR)">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <TextBlock Text="擬似見出し・スタイル整理 (STY-02 〜 STY-04)" FontWeight="SemiBold" FontSize="13.5" Margin="0,0,0,8" />
+                        <CheckBox Content="擬似見出しを検出する (STY-02)" IsChecked="{Binding Profile.Rules.StyleCleanup.DetectPseudoHeadings}" Margin="0,3" />
+                        <CheckBox Content="STY-02 を自動修正対象にする" IsChecked="{Binding Profile.Rules.StyleCleanup.AutoFixPseudoHeadings}" Margin="20,2,0,4" />
+                        <CheckBox Content="太字でない平文の番号付き見出し (第1節 / 1.1 等) も検出する" IsChecked="{Binding Profile.Rules.StyleCleanup.DetectPlainTextNumberedHeadings}" Margin="20,2,0,4" />
+                        <CheckBox Content="(1) / ア. などの細目見出し (Heading5/6) も検出する" IsChecked="{Binding Profile.Rules.StyleCleanup.DetectSubItemHeadings}" Margin="20,2,0,8" />
+                        <CheckBox Content="未使用・重複スタイルを統合整理する (STY-03)" IsChecked="{Binding Profile.Rules.StyleCleanup.AutoFixDuplicateStyles}" Margin="0,3" />
+                        <CheckBox Content="基準テンプレート (.dotx) とスタイル定義を同期する (STY-04)" IsChecked="{Binding Profile.Rules.StyleCleanup.AutoFixTemplateSync}" Margin="0,3" />
+
+                        <Separator Margin="0,10" />
+                        <TextBlock Text="見出し階層・箇条書き構造 (STR-01 〜 STR-04)" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,8" />
+                        <CheckBox Content="見出し階層の飛び越しを自動調整する (STR-01)" IsChecked="{Binding Profile.Rules.Structure.AutoFixHeadingLevelSkip}" Margin="0,3" />
+                        <CheckBox Content="自動番号付き見出しの手打ち番号重複を除去する (STR-02)" IsChecked="{Binding Profile.Rules.Structure.AutoFixMixedHeadingNumbers}" Margin="0,3" />
+                        <CheckBox Content="見出し表記 (1.1.1 等) とスタイル階層の不一致を自動修正する (STR-04)" IsChecked="{Binding Profile.Rules.Structure.AutoFixHeadingNumberStyleMismatch}" Margin="0,3" />
+                        <CheckBox Content="箇条書きリスト定義とインデントを統合する (STR-03)" IsChecked="{Binding Profile.Rules.Structure.AutoFixBulletLists}" Margin="0,3" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 4: 図・表キャプション -->
+            <TabItem Header="図・表キャプション (FIG/TBL)">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <TextBlock Text="図・図番 (FIG-01 〜 FIG-05)" FontWeight="SemiBold" FontSize="13.5" Margin="0,0,0,8" />
+                        <CheckBox Content="図・図番ルールを有効にする" IsChecked="{Binding Profile.Rules.Figures.Enabled}" Margin="0,3" />
+                        <CheckBox Content="図番欠落時に自動追加する (FIG-01)" IsChecked="{Binding Profile.Rules.Figures.AutoAddMissingCaption}" Margin="20,2" />
+                        <CheckBox Content="手打ち図番を SEQ フィールドへ変換する (FIG-02)" IsChecked="{Binding Profile.Rules.Figures.ConvertManualCaptionToField}" Margin="20,2" />
+                        <CheckBox Content="本文中の図参照を REF フィールドへ更新する (FIG-03)" IsChecked="{Binding Profile.Rules.Figures.AutoUpdateCrossReferences}" Margin="20,2" />
+                        <StackPanel Orientation="Horizontal" Margin="20,6,0,10">
+                            <TextBlock Text="ラベル:" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBox Width="65" Text="{Binding Profile.Rules.Figures.LabelPrefix}" Padding="4,2" Margin="0,0,12,0" />
+                            <TextBlock Text="位置:" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <ComboBox Width="85" ItemsSource="{Binding CaptionPositions}" SelectedItem="{Binding Profile.Rules.Figures.CaptionPosition}" Margin="0,0,12,0" />
+                            <CheckBox Content="章番号連動 (図 1-1)" IsChecked="{Binding Profile.Rules.Figures.IncludeChapterNumber}" VerticalAlignment="Center" />
+                        </StackPanel>
+
+                        <Separator Margin="0,6" />
+                        <TextBlock Text="表・表番号・レイアウト (TBL-01 〜 TBL-05)" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,8" />
+                        <CheckBox Content="表・表番号ルールを有効にする" IsChecked="{Binding Profile.Rules.Tables.Enabled}" Margin="0,3" />
+                        <CheckBox Content="表番号欠落時に自動追加する (TBL-01)" IsChecked="{Binding Profile.Rules.Tables.AutoAddMissingCaption}" Margin="20,2" />
+                        <CheckBox Content="手打ち表番号を SEQ 表フィールドへ変換する (TBL-02)" IsChecked="{Binding Profile.Rules.Tables.ConvertManualCaptionToField}" Margin="20,2" />
+                        <CheckBox Content="本文中の表参照を REF フィールドへ更新する (TBL-03)" IsChecked="{Binding Profile.Rules.Tables.AutoUpdateCrossReferences}" Margin="20,2" />
+                        <CheckBox Content="先頭行を「タイトル行の繰り返し」に設定する (TBL-04)" IsChecked="{Binding Profile.Rules.Tables.AutoFixRepeatHeaderRow}" Margin="20,2" />
+                        <CheckBox Content="行のページ跨ぎ分割を防止する (TBL-04)" IsChecked="{Binding Profile.Rules.Tables.AutoFixPreventRowSplit}" Margin="20,2" />
+                        <StackPanel Orientation="Horizontal" Margin="20,6,0,4">
+                            <TextBlock Text="ラベル:" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBox Width="65" Text="{Binding Profile.Rules.Tables.LabelPrefix}" Padding="4,2" Margin="0,0,12,0" />
+                            <TextBlock Text="位置:" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <ComboBox Width="85" ItemsSource="{Binding TableCaptionPositions}" SelectedItem="{Binding Profile.Rules.Tables.CaptionPosition}" Margin="0,0,12,0" />
+                            <CheckBox Content="章番号連動 (表 1-1)" IsChecked="{Binding Profile.Rules.Tables.IncludeChapterNumber}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 5: 表記・セキュリティ -->
+            <TabItem Header="表記・セキュリティ (TXT/SEC)">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <TextBlock Text="日本語テキスト・表記ゆれ正規化 (TXT-01 〜 TXT-03)" FontWeight="SemiBold" FontSize="13.5" Margin="0,0,0,8" />
+                        <CheckBox Content="テキスト表記ルールを有効にする" IsChecked="{Binding Profile.Rules.TextNormalization.Enabled}" Margin="0,3" />
+                        <CheckBox Content="句読点を統一する (TXT-01)" IsChecked="{Binding Profile.Rules.TextNormalization.AutoFixPunctuation}" Margin="20,2" />
+                        <StackPanel Orientation="Horizontal" Margin="38,4,0,6">
+                            <TextBlock Text="読点:" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <ComboBox Width="60" ItemsSource="{Binding CommaStyles}" SelectedItem="{Binding Profile.Rules.TextNormalization.CommaStyle}" Margin="0,0,14,0" />
+                            <TextBlock Text="句点:" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <ComboBox Width="60" ItemsSource="{Binding PeriodStyles}" SelectedItem="{Binding Profile.Rules.TextNormalization.PeriodStyle}" />
+                        </StackPanel>
+                        <CheckBox Content="全角英数字→半角、半角カタカナ→全角へ統一する (TXT-02)" IsChecked="{Binding Profile.Rules.TextNormalization.AutoFixCharacterWidth}" Margin="20,2" />
+                        <CheckBox Content="段落末尾の不要な空白スペースを除去する (TXT-03)" IsChecked="{Binding Profile.Rules.TextNormalization.AutoFixTrailingSpaces}" Margin="20,2" />
+
+                        <Separator Margin="0,10" />
+                        <TextBlock Text="メタデータ・非表示情報（社外提出前チェック SEC-01 〜 SEC-04）" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,8" />
+                        <CheckBox Content="セキュリティ・メタデータ検査を有効にする" IsChecked="{Binding Profile.Rules.Security.Enabled}" Margin="0,3" />
+                        <CheckBox Content="作成者・会社名等のメタデータをクリアする (SEC-01 自動除去)" IsChecked="{Binding Profile.Rules.Security.AutoFixMetadata}" Margin="20,2" />
+                        <CheckBox Content="残存している Word コメントをすべて削除する (SEC-02 自動除去)" IsChecked="{Binding Profile.Rules.Security.AutoFixComments}" Margin="20,2" />
+                        <CheckBox Content="未承諾の変更履歴 (Track Changes) をすべて確定する (SEC-03 自動確定)" IsChecked="{Binding Profile.Rules.Security.AutoFixTrackedChanges}" Margin="20,2" />
+                        <CheckBox Content="非表示の隠し文字 (&lt;w:vanish/&gt;) を削除する (SEC-04 自動除去)" IsChecked="{Binding Profile.Rules.Security.AutoFixHiddenText}" Margin="20,2" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+    </DockPanel>
+</Window>

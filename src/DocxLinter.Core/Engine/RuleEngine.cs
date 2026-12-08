@@ -73,10 +73,20 @@ public sealed class RuleEngine
         result.FigureMappings.AddRange(figResolution.Figures.Select(f => f.Entry));
         EmitFigureDiagnostics(figResolution, profile, filePath, result.Diagnostics);
 
-        // 3. Paragraph-by-paragraph rules (IND-*, STY-01/02, STR-*, PAR-01/02/03)
+        // 2b. Table & Cross-Ref resolution (TBL-01..TBL-05)
+        var tblResolution = new TableAndCrossRefResolver().Resolve(
+            body, bodyParagraphs, bodyStyles, bodyProtections, profile.Rules.Tables, numbering);
+        result.TotalTables = tblResolution.Tables.Count;
+        result.TableMappings.AddRange(tblResolution.Tables.Select(t => t.Entry));
+        EmitTableDiagnostics(tblResolution, profile, filePath, result.Diagnostics);
+
+        // 3. Paragraph-by-paragraph rules (IND-*, STY-01/02, STR-*, PAR-01/02/03, TXT-01..03)
         EvaluateParagraphRules(
             bodyParagraphs, bodyStyles, bodyProtections,
             styleResolver, numbering, profile, filePath, result.Diagnostics);
+
+        // 3b. Security / Metadata / Hidden info inspection (SEC-01..SEC-04)
+        EvaluateSecurityRules(doc, mainPart, bodyParagraphs, profile, filePath, result.Diagnostics);
 
         // 4. Optional Header / Footer scan if enabled
         if (!profile.Options.IgnoreHeadersAndFooters)
@@ -84,8 +94,8 @@ public sealed class RuleEngine
             EvaluateHeaderFooterRules(mainPart, styleResolver, profile, filePath, result.Diagnostics);
         }
 
-        // 5. Build Document Outline Tree (Chapters/Headings + Figures + Violation counts)
-        BuildOutlineTree(bodyParagraphs, bodyStyles, figResolution, result);
+        // 5. Build Document Outline Tree (Chapters/Headings + Figures + Tables + Violation counts)
+        BuildOutlineTree(bodyParagraphs, bodyStyles, figResolution, tblResolution, result);
 
         sw.Stop();
         result.ElapsedMilliseconds = sw.ElapsedMilliseconds;
@@ -158,21 +168,76 @@ public sealed class RuleEngine
             }
         }
 
-        // STY-04: Sync with template styles
+        // STY-04: Sync with template styles (including missing styles, fonts, sizes, bold, color, spacing, alignment)
         if (profile.Rules.StyleCleanup.SyncWithTemplateStyles && profile.TemplateStyles.Count > 0)
         {
             foreach (var tpl in profile.TemplateStyles)
             {
                 var targetId = styleResolver.ResolveTargetStyleId(tpl.CanonicalKey ?? tpl.StyleId);
-                if (!styleResolver.StylesById.ContainsKey(targetId)) continue;
+                if (!styleResolver.StylesById.ContainsKey(targetId))
+                {
+                    if (tpl.CreateIfMissing)
+                    {
+                        diagnostics.Add(new DiagnosticItem
+                        {
+                            FilePath = filePath,
+                            ParagraphIndex = 0,
+                            PartLocation = "Style",
+                            RuleId = "STY-04",
+                            RuleName = "スタイル定義の同期",
+                            Severity = DiagnosticSeverity.Warning,
+                            Message = $"基準テンプレートのスタイル '{targetId}' が文書内に存在しないため新規追加します",
+                            ExcerptText = $"StyleId={targetId}",
+                            CanAutoFix = true,
+                            IsSelected = profile.Rules.StyleCleanup.AutoFixTemplateSync,
+                            Comparisons =
+                            [
+                                new PropertyComparison
+                                {
+                                    PropertyName = $"スタイル({targetId})",
+                                    CurrentEffectiveValue = "未定義",
+                                    ExpectedOrFixedValue = $"新規作成 (Font={tpl.EastAsiaFontName ?? tpl.FontName ?? "既定"}, {tpl.FontSizePt ?? 10.5}pt)"
+                                }
+                            ],
+                            Fix = new FixDescriptor
+                            {
+                                Kind = FixKind.SyncStyleWithTemplate,
+                                TargetStyleId = targetId,
+                                StyleSnapshot = tpl
+                            }
+                        });
+                    }
+                    continue;
+                }
 
                 var current = styleResolver.ResolveStyleOnly(targetId);
-                bool differs = (tpl.FirstLineChars.HasValue && current.StyleFirstLineChars != tpl.FirstLineChars) ||
-                               (tpl.LeftChars.HasValue && current.StyleLeftChars != tpl.LeftChars) ||
-                               (tpl.KeepNext.HasValue && current.StyleKeepNext != tpl.KeepNext.Value) ||
-                               (tpl.SpacingAfterTwips.HasValue && current.StyleSpacingAfterTwips != tpl.SpacingAfterTwips);
+                var diffs = new List<PropertyComparison>();
 
-                if (differs)
+                if (tpl.FirstLineChars.HasValue && current.StyleFirstLineChars != tpl.FirstLineChars)
+                    diffs.Add(new PropertyComparison { PropertyName = "字下げ(FirstLineChars)", CurrentEffectiveValue = (current.StyleFirstLineChars ?? 0).ToString(), ExpectedOrFixedValue = tpl.FirstLineChars.Value.ToString() });
+                if (tpl.LeftChars.HasValue && current.StyleLeftChars != tpl.LeftChars)
+                    diffs.Add(new PropertyComparison { PropertyName = "左インデント(LeftChars)", CurrentEffectiveValue = (current.StyleLeftChars ?? 0).ToString(), ExpectedOrFixedValue = tpl.LeftChars.Value.ToString() });
+                if (tpl.KeepNext.HasValue && current.StyleKeepNext != tpl.KeepNext.Value)
+                    diffs.Add(new PropertyComparison { PropertyName = "分離禁止(KeepNext)", CurrentEffectiveValue = current.StyleKeepNext.ToString(), ExpectedOrFixedValue = tpl.KeepNext.Value.ToString() });
+                if (tpl.SpacingBeforeTwips.HasValue && current.StyleSpacingBeforeTwips != tpl.SpacingBeforeTwips)
+                    diffs.Add(new PropertyComparison { PropertyName = "段落前間隔", CurrentEffectiveValue = (current.StyleSpacingBeforeTwips ?? 0).ToString(), ExpectedOrFixedValue = tpl.SpacingBeforeTwips.Value.ToString() });
+                if (tpl.SpacingAfterTwips.HasValue && current.StyleSpacingAfterTwips != tpl.SpacingAfterTwips)
+                    diffs.Add(new PropertyComparison { PropertyName = "段落後間隔", CurrentEffectiveValue = (current.StyleSpacingAfterTwips ?? 0).ToString(), ExpectedOrFixedValue = tpl.SpacingAfterTwips.Value.ToString() });
+                if (!string.IsNullOrEmpty(tpl.Justification) && !string.Equals(current.Justification, tpl.Justification, StringComparison.OrdinalIgnoreCase))
+                    diffs.Add(new PropertyComparison { PropertyName = "配置", CurrentEffectiveValue = current.Justification, ExpectedOrFixedValue = tpl.Justification });
+                if (tpl.FontSizePt.HasValue && Math.Abs(current.StyleFontSizePt - tpl.FontSizePt.Value) > 0.1)
+                    diffs.Add(new PropertyComparison { PropertyName = "フォントサイズ", CurrentEffectiveValue = $"{current.StyleFontSizePt:0.#}pt", ExpectedOrFixedValue = $"{tpl.FontSizePt.Value:0.#}pt" });
+                if (tpl.IsBold.HasValue && current.StyleIsBold != tpl.IsBold.Value)
+                    diffs.Add(new PropertyComparison { PropertyName = "太字(Bold)", CurrentEffectiveValue = current.StyleIsBold.ToString(), ExpectedOrFixedValue = tpl.IsBold.Value.ToString() });
+                var tplEa = tpl.EastAsiaFontName ?? tpl.FontName;
+                if (!string.IsNullOrEmpty(tplEa) && !string.Equals(current.StyleEastAsiaFontName ?? current.StyleFontName, tplEa, StringComparison.OrdinalIgnoreCase))
+                    diffs.Add(new PropertyComparison { PropertyName = "日本語フォント", CurrentEffectiveValue = current.StyleEastAsiaFontName ?? current.StyleFontName ?? "(既定)", ExpectedOrFixedValue = tplEa });
+                if (!string.IsNullOrEmpty(tpl.AsciiFontName) && !string.Equals(current.StyleAsciiFontName, tpl.AsciiFontName, StringComparison.OrdinalIgnoreCase))
+                    diffs.Add(new PropertyComparison { PropertyName = "英数字フォント", CurrentEffectiveValue = current.StyleAsciiFontName ?? "(既定)", ExpectedOrFixedValue = tpl.AsciiFontName });
+                if (!string.IsNullOrEmpty(tpl.ColorHex) && !string.Equals(current.StyleColorHex, tpl.ColorHex, StringComparison.OrdinalIgnoreCase))
+                    diffs.Add(new PropertyComparison { PropertyName = "文字色", CurrentEffectiveValue = current.StyleColorHex ?? "(自動)", ExpectedOrFixedValue = tpl.ColorHex });
+
+                if (diffs.Count > 0)
                 {
                     diagnostics.Add(new DiagnosticItem
                     {
@@ -182,19 +247,11 @@ public sealed class RuleEngine
                         RuleId = "STY-04",
                         RuleName = "スタイル定義の同期",
                         Severity = DiagnosticSeverity.Warning,
-                        Message = $"スタイル '{targetId}' の定義が基準テンプレートと異なります",
+                        Message = $"スタイル '{targetId}' の定義（{string.Join("・", diffs.Select(d => d.PropertyName).Take(3))}）が基準テンプレートと異なります",
                         ExcerptText = $"StyleId={targetId}",
                         CanAutoFix = true,
                         IsSelected = profile.Rules.StyleCleanup.AutoFixTemplateSync,
-                        Comparisons =
-                        [
-                            new PropertyComparison
-                            {
-                                PropertyName = $"スタイル({targetId})",
-                                CurrentEffectiveValue = $"字下げ={current.StyleFirstLineChars ?? 0}, KeepNext={current.StyleKeepNext}",
-                                ExpectedOrFixedValue = $"字下げ={tpl.FirstLineChars ?? 0}, KeepNext={tpl.KeepNext ?? false}"
-                            }
-                        ],
+                        Comparisons = diffs,
                         Fix = new FixDescriptor
                         {
                             Kind = FixKind.SyncStyleWithTemplate,
@@ -206,10 +263,10 @@ public sealed class RuleEngine
             }
         }
 
-        // PAR-03: KeepNext on used Heading styles
+        // PAR-03: KeepNext on used Heading styles (Heading1..Heading6)
         if (profile.Rules.ParagraphCleanup.RequireHeadingKeepNext)
         {
-            for (int lvl = 1; lvl <= 4; lvl++)
+            for (int lvl = 1; lvl <= 6; lvl++)
             {
                 var key = $"Heading{lvl}";
                 var actualId = styleResolver.ResolveTargetStyleId(key);
@@ -267,6 +324,7 @@ public sealed class RuleEngine
         int? primaryBulletNumId = numbering.FindPrimaryBulletNumId();
         var observedBulletNumIds = new HashSet<int>();
         int? prevHeadingLevel = null;
+        int? activeHeadingLevel = null;
         int consecutiveEmpty = 0;
 
         for (int i = 0; i < paragraphs.Count; i++)
@@ -489,7 +547,12 @@ public sealed class RuleEngine
             // STY-01: Direct formatting override vs StyleRule
             if (!skipBodyIndent && styleRuleLookup.TryGetValue(st.CanonicalStyleKey, out var ruleEntry))
             {
-                bool indentDeviates = !ruleEntry.AllowDirectIndentOverride && st.HasDirectIndentOverride &&
+                bool governedByHierarchicalBody = profile.Rules.HierarchicalBody.Enabled &&
+                                                  activeHeadingLevel.HasValue &&
+                                                  st.CanonicalStyleKey.Equals("Normal", StringComparison.OrdinalIgnoreCase);
+
+                bool indentDeviates = !governedByHierarchicalBody &&
+                                      !ruleEntry.AllowDirectIndentOverride && st.HasDirectIndentOverride &&
                                       (Math.Abs(st.LeftTwips - st.StyleLeftTwips) > ruleEntry.ToleranceTwips ||
                                        Math.Abs(st.FirstLineTwips - st.StyleFirstLineTwips) > ruleEntry.ToleranceTwips ||
                                        Math.Abs(st.RightTwips - st.StyleRightTwips) > ruleEntry.ToleranceTwips);
@@ -534,21 +597,25 @@ public sealed class RuleEngine
                 }
             }
 
-            // STY-02: Pseudo-headings (Normal style + Bold/Large font or numbered heading pattern)
+            // STY-02: Pseudo-headings (Normal style + Bold/Large font or numbered/Japanese chapter-section-subsection pattern)
             if (profile.Rules.StyleCleanup.DetectPseudoHeadings &&
                 !st.HeadingLevel.HasValue &&
                 st.CanonicalStyleKey.Equals("Normal", StringComparison.OrdinalIgnoreCase) &&
                 !prot.HasDrawing &&
-                plainText.Trim().Length is >= 2 and <= 60 &&
+                plainText.Trim().Length is >= 2 and <= 70 &&
                 !plainText.TrimEnd().EndsWith('。'))
             {
                 bool looksLikeHeadingFont = st.IsBold && st.FontSizePt >= profile.Rules.StyleCleanup.MinHeadingFontSizePt;
-                bool looksLikeNumberedHeading = PseudoHeadingNumberRegex.IsMatch(plainText);
+                bool hasExplicitPattern = HeadingPatternClassifier.TryClassifyExplicitHeadingLevel(
+                    plainText, profile.Rules.StyleCleanup.DetectSubItemHeadings, out int explicitLevel, out string patternLabel);
+                bool looksLikeNumberedHeading = hasExplicitPattern &&
+                    (st.IsBold || (profile.Rules.StyleCleanup.DetectPlainTextNumberedHeadings && !st.IsBulletList && !st.IsNumberedList));
 
-                if (looksLikeHeadingFont || (looksLikeNumberedHeading && st.IsBold))
+                if (looksLikeHeadingFont || looksLikeNumberedHeading)
                 {
-                    int suggestedLevel = GuessHeadingLevel(plainText, st.FontSizePt);
+                    int suggestedLevel = hasExplicitPattern ? explicitLevel : GuessHeadingLevel(plainText, st.FontSizePt);
                     string targetStyleId = styleResolver.ResolveTargetStyleId($"Heading{suggestedLevel}");
+                    string detailReason = hasExplicitPattern ? $"見出しパターン({patternLabel})" : $"Bold={st.IsBold}, {st.FontSizePt}pt";
 
                     diagnostics.Add(new DiagnosticItem
                     {
@@ -558,7 +625,7 @@ public sealed class RuleEngine
                         RuleId = "STY-02",
                         RuleName = "擬似見出しの検出",
                         Severity = DiagnosticSeverity.Warning,
-                        Message = $"「標準」スタイルのまま見出し風の書式になっています（推奨: {targetStyleId}）",
+                        Message = $"「標準」スタイルのまま見出し ({detailReason}) になっています（推奨: {targetStyleId}）",
                         ExcerptText = excerpt,
                         CanAutoFix = true,
                         IsSelected = profile.Rules.StyleCleanup.AutoFixPseudoHeadings,
@@ -567,25 +634,75 @@ public sealed class RuleEngine
                             new PropertyComparison
                             {
                                 PropertyName = "段落スタイル",
-                                CurrentEffectiveValue = $"{st.StyleId} (Bold={st.IsBold}, {st.FontSizePt}pt)",
+                                CurrentEffectiveValue = $"{st.StyleId} ({detailReason})",
                                 ExpectedOrFixedValue = targetStyleId
                             }
                         ],
                         Fix = new FixDescriptor
                         {
                             Kind = FixKind.AssignHeadingStyle,
-                            TargetStyleId = targetStyleId
+                            TargetStyleId = targetStyleId,
+                            IntParam1 = suggestedLevel
                         }
                     });
+
+                    if (profile.Rules.StyleCleanup.AutoFixPseudoHeadings)
+                    {
+                        activeHeadingLevel = suggestedLevel;
+                    }
                 }
             }
 
-            // STR-01: Heading level skip
+            // STR-01 / STR-04 / STR-02: Heading hierarchy & number-style consistency
             if (st.HeadingLevel is int hLevel)
             {
+                int effectiveHLevel = hLevel;
+
+                // STR-04: Heading numbering pattern vs assigned Heading level mismatch
+                if (profile.Rules.Structure.DetectHeadingNumberStyleMismatch &&
+                    HeadingPatternClassifier.TryClassifyExplicitHeadingLevel(
+                        plainText, profile.Rules.StyleCleanup.DetectSubItemHeadings, out int expectedHLevel, out string hPatternLabel) &&
+                    expectedHLevel != hLevel)
+                {
+                    string targetStyleId = styleResolver.ResolveTargetStyleId($"Heading{expectedHLevel}");
+                    diagnostics.Add(new DiagnosticItem
+                    {
+                        FilePath = filePath,
+                        ParagraphIndex = pNum,
+                        PartLocation = partLoc,
+                        RuleId = "STR-04",
+                        RuleName = "見出し番号とスタイルの階層不一致",
+                        Severity = DiagnosticSeverity.Warning,
+                        Message = $"見出し表記「{hPatternLabel}」に対してスタイル階層 (Heading{hLevel}) が一致していません（推奨: {targetStyleId}）",
+                        ExcerptText = excerpt,
+                        CanAutoFix = true,
+                        IsSelected = profile.Rules.Structure.AutoFixHeadingNumberStyleMismatch,
+                        Comparisons =
+                        [
+                            new PropertyComparison
+                            {
+                                PropertyName = "見出しスタイル階層",
+                                CurrentEffectiveValue = $"Heading{hLevel} ({st.StyleId})",
+                                ExpectedOrFixedValue = $"Heading{expectedHLevel} ({targetStyleId})"
+                            }
+                        ],
+                        Fix = new FixDescriptor
+                        {
+                            Kind = FixKind.AdjustHeadingLevel,
+                            TargetStyleId = targetStyleId,
+                            IntParam1 = expectedHLevel
+                        }
+                    });
+
+                    if (profile.Rules.Structure.AutoFixHeadingNumberStyleMismatch)
+                    {
+                        effectiveHLevel = expectedHLevel;
+                    }
+                }
+
                 if (profile.Rules.Structure.DetectHeadingLevelSkip &&
                     prevHeadingLevel.HasValue &&
-                    hLevel > prevHeadingLevel.Value + 1)
+                    effectiveHLevel > prevHeadingLevel.Value + 1)
                 {
                     int fixedLevel = prevHeadingLevel.Value + 1;
                     string targetStyleId = styleResolver.ResolveTargetStyleId($"Heading{fixedLevel}");
@@ -598,7 +715,7 @@ public sealed class RuleEngine
                         RuleId = "STR-01",
                         RuleName = "見出し階層の飛躍",
                         Severity = DiagnosticSeverity.Warning,
-                        Message = $"見出し{prevHeadingLevel.Value} の直後に 見出し{hLevel} が来ています（階層スキップ）",
+                        Message = $"見出し{prevHeadingLevel.Value} の直後に 見出し{effectiveHLevel} が来ています（階層スキップ）",
                         ExcerptText = excerpt,
                         CanAutoFix = true,
                         IsSelected = profile.Rules.Structure.AutoFixHeadingLevelSkip,
@@ -607,18 +724,25 @@ public sealed class RuleEngine
                             new PropertyComparison
                             {
                                 PropertyName = "見出し階層",
-                                CurrentEffectiveValue = $"Heading{hLevel}",
+                                CurrentEffectiveValue = $"Heading{effectiveHLevel}",
                                 ExpectedOrFixedValue = $"Heading{fixedLevel} ({targetStyleId})"
                             }
                         ],
                         Fix = new FixDescriptor
                         {
                             Kind = FixKind.AdjustHeadingLevel,
-                            TargetStyleId = targetStyleId
+                            TargetStyleId = targetStyleId,
+                            IntParam1 = fixedLevel
                         }
                     });
+
+                    if (profile.Rules.Structure.AutoFixHeadingLevelSkip)
+                    {
+                        effectiveHLevel = fixedLevel;
+                    }
                 }
-                prevHeadingLevel = hLevel;
+                prevHeadingLevel = effectiveHLevel;
+                activeHeadingLevel = effectiveHLevel;
 
                 // STR-02: Mixed manual heading number + auto numbering
                 if (profile.Rules.Structure.DetectMixedHeadingNumbers &&
@@ -722,6 +846,177 @@ public sealed class RuleEngine
                             }
                         ],
                         Fix = new FixDescriptor { Kind = FixKind.SplitSoftLineBreaks }
+                    });
+                }
+            }
+
+            // IND-05: Chapter / Section / Subsection hierarchical body indentation & style
+            if (profile.Rules.HierarchicalBody.Enabled &&
+                activeHeadingLevel.HasValue &&
+                !st.HeadingLevel.HasValue &&
+                !prot.HasDrawing &&
+                !st.IsBulletList &&
+                !st.IsNumberedList &&
+                !st.CanonicalStyleKey.Equals("Caption", StringComparison.OrdinalIgnoreCase))
+            {
+                var hb = profile.Rules.HierarchicalBody;
+                int clamped = Math.Clamp(activeHeadingLevel.Value, 1, Math.Max(1, hb.MaxHeadingLevelForIndent));
+                int expectedLeftChars = hb.BaseLeftChars + (clamped - 1) * hb.StepLeftCharsPerLevel;
+                int expectedLeftTwips = OpenXmlHelpers.CharsToTwips(expectedLeftChars, st.FontSizePt);
+                int expectedFirstLineChars = hb.BodyFirstLineChars;
+                int expectedFirstLineTwips = OpenXmlHelpers.CharsToTwips(expectedFirstLineChars, st.FontSizePt);
+                string? targetBodyStyleId = hb.UseDedicatedBodyStyles ? $"{hb.DedicatedStyleIdPrefix}{clamped}" : null;
+
+                bool styleMismatch = hb.UseDedicatedBodyStyles &&
+                                     !string.Equals(st.StyleId, targetBodyStyleId, StringComparison.OrdinalIgnoreCase);
+                bool leftMismatch = Math.Abs(st.LeftTwips - expectedLeftTwips) > 25;
+                bool firstLineMismatch = expectedFirstLineChars > 0 && Math.Abs(st.FirstLineTwips - expectedFirstLineTwips) > 25;
+
+                if (styleMismatch || leftMismatch || firstLineMismatch)
+                {
+                    string expectedDesc = hb.UseDedicatedBodyStyles
+                        ? $"{targetBodyStyleId} (Left={expectedLeftChars / 100.0:0.#}字, FirstLine={expectedFirstLineChars / 100.0:0.#}字)"
+                        : $"LeftChars={expectedLeftChars} ({expectedLeftChars / 100.0:0.#}字), FirstLineChars={expectedFirstLineChars} ({expectedFirstLineChars / 100.0:0.#}字)";
+
+                    diagnostics.Add(new DiagnosticItem
+                    {
+                        FilePath = filePath,
+                        ParagraphIndex = pNum,
+                        PartLocation = partLoc,
+                        RuleId = "IND-05",
+                        RuleName = "見出し階層に応じた本文インデント・スタイル統一",
+                        Severity = DiagnosticSeverity.Warning,
+                        Message = $"直前の見出し階層 (レベル{activeHeadingLevel.Value}) に対して本文の左インデント・スタイルが不整合です",
+                        ExcerptText = excerpt,
+                        CanAutoFix = true,
+                        IsSelected = hb.AutoFix,
+                        Comparisons =
+                        [
+                            new PropertyComparison
+                            {
+                                PropertyName = "階層本文インデント / スタイル",
+                                CurrentEffectiveValue = $"Style={st.StyleId}, Left={st.LeftTwips}twips, FirstLine={st.FirstLineTwips}twips",
+                                ExpectedOrFixedValue = expectedDesc
+                            }
+                        ],
+                        Fix = new FixDescriptor
+                        {
+                            Kind = FixKind.ApplyHierarchicalBodyStyleAndIndent,
+                            TargetStyleId = targetBodyStyleId,
+                            IntParam1 = expectedLeftChars,
+                            IntParam2 = expectedFirstLineChars,
+                            IntParam3 = clamped,
+                            BoolParam1 = hb.UseDedicatedBodyStyles
+                        }
+                    });
+                }
+            }
+
+            // TXT-01..TXT-03: Japanese text & typography normalization (outside fields, non-drawing)
+            if (profile.Rules.TextNormalization.Enabled && !prot.HasDrawing)
+            {
+                var txtCfg = profile.Rules.TextNormalization;
+                var plainOutside = GetPlainTextOutsideFieldsForTextRules(p);
+
+                if (txtCfg.UnifyPunctuation && !string.IsNullOrEmpty(plainOutside))
+                {
+                    var normPunc = TextNormalizer.NormalizePunctuation(plainOutside, txtCfg.CommaStyle, txtCfg.PeriodStyle);
+                    if (!string.Equals(plainOutside, normPunc, StringComparison.Ordinal))
+                    {
+                        diagnostics.Add(new DiagnosticItem
+                        {
+                            FilePath = filePath,
+                            ParagraphIndex = pNum,
+                            PartLocation = partLoc,
+                            RuleId = "TXT-01",
+                            RuleName = "句読点の統一",
+                            Severity = DiagnosticSeverity.Info,
+                            Message = $"句読点がルール（{txtCfg.CommaStyle} / {txtCfg.PeriodStyle}）と混在しています",
+                            ExcerptText = excerpt,
+                            CanAutoFix = true,
+                            IsSelected = txtCfg.AutoFixPunctuation,
+                            Comparisons =
+                            [
+                                new PropertyComparison
+                                {
+                                    PropertyName = "句読点",
+                                    CurrentEffectiveValue = excerpt,
+                                    ExpectedOrFixedValue = normPunc.Length > 60 ? normPunc[..60] + "..." : normPunc
+                                }
+                            ],
+                            Fix = new FixDescriptor
+                            {
+                                Kind = FixKind.NormalizePunctuation,
+                                StringParam1 = txtCfg.CommaStyle,
+                                StringParam2 = txtCfg.PeriodStyle
+                            }
+                        });
+                    }
+                }
+
+                if (txtCfg.NormalizeCharacterWidth && !string.IsNullOrEmpty(plainOutside))
+                {
+                    var normWidth = TextNormalizer.NormalizeWidth(
+                        plainOutside,
+                        txtCfg.ConvertFullWidthAlphanumericToHalfWidth,
+                        txtCfg.ConvertHalfWidthKatakanaToFullWidth);
+                    if (!string.Equals(plainOutside, normWidth, StringComparison.Ordinal))
+                    {
+                        diagnostics.Add(new DiagnosticItem
+                        {
+                            FilePath = filePath,
+                            ParagraphIndex = pNum,
+                            PartLocation = partLoc,
+                            RuleId = "TXT-02",
+                            RuleName = "全角・半角の統一",
+                            Severity = DiagnosticSeverity.Info,
+                            Message = "全角英数字または半角カタカナの表記ゆれを検出しました",
+                            ExcerptText = excerpt,
+                            CanAutoFix = true,
+                            IsSelected = txtCfg.AutoFixCharacterWidth,
+                            Comparisons =
+                            [
+                                new PropertyComparison
+                                {
+                                    PropertyName = "全角/半角",
+                                    CurrentEffectiveValue = excerpt,
+                                    ExpectedOrFixedValue = normWidth.Length > 60 ? normWidth[..60] + "..." : normWidth
+                                }
+                            ],
+                            Fix = new FixDescriptor
+                            {
+                                Kind = FixKind.NormalizeCharacterWidth,
+                                IntParam1 = txtCfg.ConvertFullWidthAlphanumericToHalfWidth ? 1 : 0,
+                                IntParam2 = txtCfg.ConvertHalfWidthKatakanaToFullWidth ? 1 : 0
+                            }
+                        });
+                    }
+                }
+
+                if (txtCfg.TrimTrailingSpaces && TextNormalizer.HasTrailingSpaces(plainText))
+                {
+                    diagnostics.Add(new DiagnosticItem
+                    {
+                        FilePath = filePath,
+                        ParagraphIndex = pNum,
+                        PartLocation = partLoc,
+                        RuleId = "TXT-03",
+                        RuleName = "行末の不要な空白除去",
+                        Severity = DiagnosticSeverity.Info,
+                        Message = "段落の末尾に不要な空白スペースが含まれています",
+                        ExcerptText = excerpt,
+                        CanAutoFix = true,
+                        IsSelected = txtCfg.AutoFixTrailingSpaces,
+                        Comparisons =
+                        [
+                            new PropertyComparison
+                            {
+                                PropertyName = "行末空白",
+                                CurrentEffectiveValue = "末尾スペースあり",
+                                ExpectedOrFixedValue = "末尾スペースを除去"
+                            }
+                        ],
+                        Fix = new FixDescriptor { Kind = FixKind.TrimTrailingSpaces }
                     });
                 }
             }
@@ -1040,10 +1335,419 @@ public sealed class RuleEngine
         return fontSizePt >= 13.0 ? 2 : 1;
     }
 
+    private static string GetPlainTextOutsideFieldsForTextRules(Paragraph p)
+    {
+        var sb = new System.Text.StringBuilder();
+        int fieldDepth = 0;
+        foreach (var child in p.ChildElements)
+        {
+            if (child is SimpleField) continue;
+            if (child is Run run)
+            {
+                var fc = run.GetFirstChild<FieldChar>();
+                if (fc?.FieldCharType?.Value == FieldCharValues.Begin) { fieldDepth++; continue; }
+                if (fc?.FieldCharType?.Value == FieldCharValues.End) { if (fieldDepth > 0) fieldDepth--; continue; }
+                if (fieldDepth == 0)
+                {
+                    foreach (var t in run.Elements<Text>())
+                        sb.Append(t.Text);
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static void EmitTableDiagnostics(
+        TableAndCrossRefResolution tblRes,
+        LinterProfile profile,
+        string filePath,
+        List<DiagnosticItem> diagnostics)
+    {
+        var cfg = profile.Rules.Tables;
+        if (!cfg.Enabled) return;
+
+        foreach (var tbl in tblRes.Tables)
+        {
+            var e = tbl.Entry;
+            if (!e.HasCaption)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = tbl.AnchorParagraphIndex,
+                    TableIndex = tbl.TableIndex,
+                    PartLocation = "TableElement",
+                    RuleId = "TBL-01",
+                    RuleName = "表番号の欠落検出・自動追加",
+                    Severity = DiagnosticSeverity.Error,
+                    Message = $"表 #{tbl.TableIndex} に表番号キャプションがありません（自動追加候補: {e.NewLabel}）",
+                    ExcerptText = $"[表 #{tbl.TableIndex}]",
+                    CanAutoFix = true,
+                    IsSelected = cfg.AutoAddMissingCaption,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "表番号キャプション",
+                            CurrentEffectiveValue = "なし",
+                            ExpectedOrFixedValue = $"{e.NewLabel} {e.CaptionTitle} (SEQ表 + {e.BookmarkName})"
+                        }
+                    ],
+                    Fix = new FixDescriptor
+                    {
+                        Kind = FixKind.InsertMissingTableCaption,
+                        IntParam1 = tbl.TableIndex,
+                        StringParam1 = e.NewLabel,
+                        StringParam2 = e.BookmarkName,
+                        StringParam3 = e.CaptionTitle
+                    }
+                });
+            }
+            else if (e.IsManualCaption)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = e.CaptionParagraphIndex ?? tbl.AnchorParagraphIndex,
+                    TableIndex = tbl.TableIndex,
+                    PartLocation = "Body",
+                    RuleId = "TBL-02",
+                    RuleName = "手打ち表番号のフィールド化・連番正規化",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"手打ち表番号 '{e.OldLabel}' を正式なSEQフィールド '{e.NewLabel}' へ正規化します",
+                    ExcerptText = $"{e.OldLabel} {e.CaptionTitle}",
+                    CanAutoFix = true,
+                    IsSelected = cfg.ConvertManualCaptionToField,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "表番号形式",
+                            CurrentEffectiveValue = $"手打ち ({e.OldLabel})",
+                            ExpectedOrFixedValue = $"SEQフィールド ({e.NewLabel}) + {e.BookmarkName}"
+                        }
+                    ],
+                    Fix = new FixDescriptor
+                    {
+                        Kind = FixKind.ConvertManualTableCaptionToField,
+                        StringParam1 = e.NewLabel,
+                        StringParam2 = e.BookmarkName,
+                        StringParam3 = e.CaptionTitle
+                    }
+                });
+            }
+
+            if (tbl.NeedsHeaderRowRepeat || tbl.NeedsCantSplit || tbl.NeedsAlignmentFix || tbl.NeedsCaptionKeepNext)
+            {
+                var issues = new List<string>();
+                if (tbl.NeedsHeaderRowRepeat) issues.Add("タイトル行の繰り返し(tblHeader)");
+                if (tbl.NeedsCantSplit) issues.Add("行の分割防止(cantSplit)");
+                if (tbl.NeedsAlignmentFix) issues.Add($"配置({cfg.Alignment})");
+                if (tbl.NeedsCaptionKeepNext) issues.Add("キャプション分離防止(keepNext)");
+
+                bool autoFixLayout = (tbl.NeedsHeaderRowRepeat && cfg.AutoFixRepeatHeaderRow) ||
+                                     (tbl.NeedsCantSplit && cfg.AutoFixPreventRowSplit) ||
+                                     (tbl.NeedsAlignmentFix && cfg.AutoFixTableAlignment) ||
+                                     tbl.NeedsCaptionKeepNext;
+
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = tbl.AnchorParagraphIndex,
+                    TableIndex = tbl.TableIndex,
+                    PartLocation = "TableElement",
+                    RuleId = "TBL-04",
+                    RuleName = "表の配置・タイトル行繰り返し・行分割防止",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"表 #{tbl.TableIndex} ({e.NewLabel}) にレイアウト設定が不足しています: {string.Join("・", issues)}",
+                    ExcerptText = $"[表 #{tbl.TableIndex}] {e.NewLabel}",
+                    CanAutoFix = true,
+                    IsSelected = autoFixLayout,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "表レイアウト",
+                            CurrentEffectiveValue = string.Join(", ", issues) + " 未設定/不一致",
+                            ExpectedOrFixedValue = $"配置={cfg.Alignment}, 先頭行繰り返し, 行分割防止"
+                        }
+                    ],
+                    Fix = new FixDescriptor
+                    {
+                        Kind = FixKind.ConfigureTableLayoutAndHeader,
+                        IntParam1 = tbl.TableIndex,
+                        IntParam2 = e.CaptionParagraphIndex ?? 0,
+                        StringParam1 = cfg.Alignment,
+                        BoolParam1 = tbl.NeedsHeaderRowRepeat
+                    }
+                });
+            }
+        }
+
+        foreach (var cref in tblRes.CrossRefIssues)
+        {
+            if (cref.IsBroken)
+            {
+                if (!cfg.DetectBrokenAndUnreferenced) continue;
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = cref.ParagraphIndex,
+                    PartLocation = "Body",
+                    RuleId = "TBL-05",
+                    RuleName = "リンク切れ・未参照表の検出",
+                    Severity = DiagnosticSeverity.Error,
+                    Message = $"存在しない表番号またはリンク切れの参照 ('{cref.MatchedText}') があります",
+                    ExcerptText = cref.ExcerptText,
+                    CanAutoFix = false,
+                    IsSelected = false,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "表相互参照",
+                            CurrentEffectiveValue = cref.MatchedText,
+                            ExpectedOrFixedValue = "手動確認が必要（参照先の表が存在しません）"
+                        }
+                    ]
+                });
+            }
+            else if (cref.TargetFigure is not null)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = cref.ParagraphIndex,
+                    PartLocation = "Body",
+                    RuleId = "TBL-03",
+                    RuleName = "表番号参照（相互参照）の自動更新・リンク化",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = cref.IsExistingField
+                        ? $"表参照キャッシュが古い値です ('{cref.MatchedText}' → '{cref.ExpectedDisplayText}')"
+                        : $"手打ちの表参照 '{cref.MatchedText}' をREFフィールド '{cref.ExpectedDisplayText}' へ置換します",
+                    ExcerptText = cref.ExcerptText,
+                    CanAutoFix = true,
+                    IsSelected = cfg.AutoUpdateCrossReferences,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "参照形式",
+                            CurrentEffectiveValue = cref.IsExistingField ? "REFフィールド (旧キャッシュ)" : "手打ちテキスト",
+                            ExpectedOrFixedValue = "REFフィールド"
+                        },
+                        new PropertyComparison
+                        {
+                            PropertyName = "参照先",
+                            CurrentEffectiveValue = cref.MatchedText,
+                            ExpectedOrFixedValue = $"{cref.ExpectedDisplayText} ({cref.TargetFigure.BookmarkName})"
+                        }
+                    ],
+                    Fix = new FixDescriptor
+                    {
+                        Kind = FixKind.UpdateOrLinkCrossReference,
+                        StringParam1 = cref.MatchedText,
+                        StringParam2 = cref.TargetFigure.BookmarkName,
+                        StringParam3 = cref.ExpectedDisplayText,
+                        BoolParam1 = cref.IsExistingField
+                    }
+                });
+            }
+        }
+
+        if (cfg.DetectBrokenAndUnreferenced)
+        {
+            foreach (var unref in tblRes.UnreferencedTables)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = unref.FigureParagraphIndex,
+                    PartLocation = "Body",
+                    RuleId = "TBL-05",
+                    RuleName = "リンク切れ・未参照表の検出",
+                    Severity = DiagnosticSeverity.Info,
+                    Message = $"表 '{unref.NewLabel}' は本文から一度も参照されていません",
+                    ExcerptText = $"{unref.NewLabel} {unref.CaptionTitle}",
+                    CanAutoFix = false,
+                    IsSelected = false,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "本文からの参照数",
+                            CurrentEffectiveValue = "0 件",
+                            ExpectedOrFixedValue = "本文での言及・参照を確認"
+                        }
+                    ]
+                });
+            }
+        }
+    }
+
+    private static void EvaluateSecurityRules(
+        WordprocessingDocument doc,
+        MainDocumentPart mainPart,
+        IReadOnlyList<Paragraph> bodyParagraphs,
+        LinterProfile profile,
+        string filePath,
+        List<DiagnosticItem> diagnostics)
+    {
+        var sec = profile.Rules.Security;
+        if (!sec.Enabled) return;
+
+        // SEC-01: Document metadata (Creator, LastModifiedBy, Company, etc.)
+        if (sec.InspectMetadata)
+        {
+            var foundProps = new List<string>();
+            var pkg = doc.PackageProperties;
+            if (!string.IsNullOrWhiteSpace(pkg.Creator)) foundProps.Add("作成者(Creator)");
+            if (!string.IsNullOrWhiteSpace(pkg.LastModifiedBy)) foundProps.Add("最終更新者(LastModifiedBy)");
+            if (!string.IsNullOrWhiteSpace(pkg.Subject)) foundProps.Add("件名(Subject)");
+            if (!string.IsNullOrWhiteSpace(pkg.Keywords)) foundProps.Add("キーワード(Keywords)");
+
+            var ext = doc.ExtendedFilePropertiesPart?.Properties;
+            if (!string.IsNullOrWhiteSpace(ext?.Company?.Text)) foundProps.Add("会社名(Company)");
+            if (!string.IsNullOrWhiteSpace(ext?.Manager?.Text)) foundProps.Add("管理者(Manager)");
+
+            if (foundProps.Count > 0)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = 0,
+                    PartLocation = "Metadata",
+                    RuleId = "SEC-01",
+                    RuleName = "文書メタデータ（個人情報）の検査・除去",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"文書プロパティにメタデータが残っています: {string.Join("・", foundProps)}",
+                    ExcerptText = string.Join(", ", foundProps),
+                    CanAutoFix = true,
+                    IsSelected = sec.AutoFixMetadata,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "文書プロパティ",
+                            CurrentEffectiveValue = $"設定あり ({string.Join(", ", foundProps)})",
+                            ExpectedOrFixedValue = "社外提出向けにクリア"
+                        }
+                    ],
+                    Fix = new FixDescriptor { Kind = FixKind.ScrubDocumentMetadata }
+                });
+            }
+        }
+
+        // SEC-02: Residual Word comments
+        if (sec.InspectComments)
+        {
+            int commentCount = mainPart.WordprocessingCommentsPart?.Comments?.Elements<Comment>().Count() ?? 0;
+            if (commentCount > 0)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = 0,
+                    PartLocation = "Metadata",
+                    RuleId = "SEC-02",
+                    RuleName = "残存コメントの検出・除去",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"文書内に未解決の Word コメントが {commentCount} 件残っています",
+                    ExcerptText = $"コメント {commentCount} 件",
+                    CanAutoFix = true,
+                    IsSelected = sec.AutoFixComments,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "文書内コメント",
+                            CurrentEffectiveValue = $"{commentCount} 件残存",
+                            ExpectedOrFixedValue = "すべてのコメントを削除"
+                        }
+                    ],
+                    Fix = new FixDescriptor { Kind = FixKind.RemoveExistingComments }
+                });
+            }
+        }
+
+        // SEC-03: Residual Track Changes
+        if (sec.InspectTrackedChanges && mainPart.Document?.Body is { } body)
+        {
+            int revCount = body.Descendants<InsertedRun>().Count() +
+                           body.Descendants<DeletedRun>().Count() +
+                           body.Descendants<ParagraphPropertiesChange>().Count() +
+                           body.Descendants<RunPropertiesChange>().Count();
+            if (revCount > 0)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = 0,
+                    PartLocation = "Metadata",
+                    RuleId = "SEC-03",
+                    RuleName = "未承諾の変更履歴の検出・確定",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"文書内に未承諾の変更履歴 (Track Changes) が {revCount} 箇所残っています",
+                    ExcerptText = $"変更履歴 {revCount} 箇所",
+                    CanAutoFix = true,
+                    IsSelected = sec.AutoFixTrackedChanges,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "残存変更履歴",
+                            CurrentEffectiveValue = $"{revCount} 箇所",
+                            ExpectedOrFixedValue = "変更をすべて承諾して確定"
+                        }
+                    ],
+                    Fix = new FixDescriptor { Kind = FixKind.AcceptExistingRevisions }
+                });
+            }
+        }
+
+        // SEC-04: Hidden text (<w:vanish/>)
+        if (sec.InspectHiddenText)
+        {
+            for (int i = 0; i < bodyParagraphs.Count; i++)
+            {
+                var p = bodyParagraphs[i];
+                bool hasHidden = p.Elements<Run>().Any(r =>
+                    r.RunProperties?.Vanish is { } v && (v.Val is null || v.Val.Value));
+                if (hasHidden)
+                {
+                    diagnostics.Add(new DiagnosticItem
+                    {
+                        FilePath = filePath,
+                        ParagraphIndex = i + 1,
+                        PartLocation = "Body",
+                        RuleId = "SEC-04",
+                        RuleName = "隠し文字の検出・除去",
+                        Severity = DiagnosticSeverity.Warning,
+                        Message = "段落内に非表示の隠し文字 (<w:vanish/>) が含まれています",
+                        ExcerptText = OpenXmlHelpers.GetTruncatedExcerpt(p),
+                        CanAutoFix = true,
+                        IsSelected = sec.AutoFixHiddenText,
+                        Comparisons =
+                        [
+                            new PropertyComparison
+                            {
+                                PropertyName = "隠し文字",
+                                CurrentEffectiveValue = "含まれる",
+                                ExpectedOrFixedValue = "隠し文字を削除"
+                            }
+                        ],
+                        Fix = new FixDescriptor { Kind = FixKind.RemoveHiddenText }
+                    });
+                }
+            }
+        }
+    }
+
     private static void BuildOutlineTree(
         IReadOnlyList<Paragraph> bodyParagraphs,
         IReadOnlyList<EffectiveParagraphStyle> bodyStyles,
         CaptionAndCrossRefResolution figRes,
+        TableAndCrossRefResolution tblRes,
         AnalysisResult result)
     {
         var violationCountByPara = result.Diagnostics
@@ -1052,6 +1756,9 @@ public sealed class RuleEngine
             .ToDictionary(g => g.Key, g => g.Count());
 
         var figByPara = figRes.Figures.ToDictionary(f => f.Entry.FigureParagraphIndex, f => f.Entry);
+        var tblByAnchor = tblRes.Tables
+            .GroupBy(t => t.AnchorParagraphIndex)
+            .ToDictionary(g => g.Key, g => g.ToList());
 
         var root = new DocumentOutlineNode
         {
@@ -1059,7 +1766,7 @@ public sealed class RuleEngine
             Kind = OutlineNodeKind.Document,
             HeadingLevel = 0,
             ParagraphIndex = 0,
-            ViolationCount = result.Diagnostics.Count(d => d.PartLocation == "Style")
+            ViolationCount = result.Diagnostics.Count(d => d.PartLocation is "Style" or "Metadata")
         };
 
         var stack = new Stack<DocumentOutlineNode>();
@@ -1111,6 +1818,23 @@ public sealed class RuleEngine
             else if (pViolations > 0)
             {
                 stack.Peek().ViolationCount += pViolations;
+            }
+
+            if (tblByAnchor.TryGetValue(pNum, out var anchoredTables))
+            {
+                foreach (var tblCtx in anchoredTables)
+                {
+                    var te = tblCtx.Entry;
+                    int tblViol = result.Diagnostics.Count(d => d.TableIndex == tblCtx.TableIndex);
+                    stack.Peek().Children.Add(new DocumentOutlineNode
+                    {
+                        Title = $"[表] {te.NewLabel} {(te.CaptionTitle == "[タイトルを入力]" ? "" : te.CaptionTitle)}".Trim(),
+                        Kind = OutlineNodeKind.Table,
+                        HeadingLevel = 99,
+                        ParagraphIndex = pNum,
+                        ViolationCount = tblViol
+                    });
+                }
             }
         }
 

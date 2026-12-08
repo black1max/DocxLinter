@@ -38,6 +38,9 @@ public sealed class EffectiveParagraphStyle
     public bool StyleIsBold { get; set; }
     public string? FontName { get; set; }
     public string? StyleFontName { get; set; }
+    public string? StyleEastAsiaFontName { get; set; }
+    public string? StyleAsciiFontName { get; set; }
+    public string? StyleColorHex { get; set; }
 
     public int? NumId { get; set; }
     public int? Ilvl { get; set; }

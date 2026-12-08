@@ -1,0 +1,73 @@
+{
+  "profileName": "社外提出・公開前クリーンアップルール",
+  "version": "1.2",
+  "options": {
+    "ignoreTables": false,
+    "ignoreHeadersAndFooters": true,
+    "ignoreTextBoxes": true,
+    "protectParagraphsWithDrawingsFromBodyIndent": true
+  },
+  "rules": {
+    "pseudoIndent": {
+      "enabled": true,
+      "autoFix": true,
+      "detectFullWidthSpace": true,
+      "detectHalfWidthSpace": true,
+      "minHalfWidthSpaces": 2,
+      "detectLeadingTabs": true,
+      "convertToFirstLineChars": 100
+    },
+    "textNormalization": {
+      "enabled": true,
+      "unifyPunctuation": true,
+      "autoFixPunctuation": true,
+      "commaStyle": "、",
+      "periodStyle": "。",
+      "normalizeCharacterWidth": true,
+      "autoFixCharacterWidth": true,
+      "convertFullWidthAlphanumericToHalfWidth": true,
+      "convertHalfWidthKatakanaToFullWidth": true,
+      "trimTrailingSpaces": true,
+      "autoFixTrailingSpaces": true
+    },
+    "security": {
+      "enabled": true,
+      "inspectMetadata": true,
+      "autoFixMetadata": true,
+      "inspectComments": true,
+      "autoFixComments": true,
+      "inspectTrackedChanges": true,
+      "autoFixTrackedChanges": true,
+      "inspectHiddenText": true,
+      "autoFixHiddenText": true
+    },
+    "styleRules": [
+      {
+        "targetStyleId": "Normal",
+        "allowDirectIndentOverride": false,
+        "allowDirectFontOverride": true,
+        "allowDirectSpacingOverride": false,
+        "expectedIndent": { "leftChars": 0, "firstLineChars": 100, "rightChars": 0 },
+        "toleranceTwips": 20
+      }
+    ],
+    "emptyParagraphs": {
+      "enabled": true,
+      "maxConsecutiveAllowed": 1,
+      "autoFix": true,
+      "replacementSpacingAfterTwips": 120
+    },
+    "figures": {
+      "enabled": true,
+      "autoAddMissingCaption": true,
+      "convertManualCaptionToField": true,
+      "autoUpdateCrossReferences": true
+    },
+    "tables": {
+      "enabled": true,
+      "autoAddMissingCaption": true,
+      "convertManualCaptionToField": true,
+      "autoUpdateCrossReferences": true
+    }
+  }
+}

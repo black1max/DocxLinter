@@ -112,6 +112,51 @@ public sealed class LinterProfile
                         RightChars = 0
                     },
                     ToleranceTwips = 20
+                },
+                new StyleRuleEntry
+                {
+                    TargetStyleId = "Heading4",
+                    AllowDirectIndentOverride = false,
+                    AllowDirectFontOverride = false,
+                    AllowDirectSpacingOverride = false,
+                    RequireKeepNext = true,
+                    ExpectedIndent = new ExpectedIndentConfig
+                    {
+                        LeftChars = 0,
+                        FirstLineChars = 0,
+                        RightChars = 0
+                    },
+                    ToleranceTwips = 20
+                },
+                new StyleRuleEntry
+                {
+                    TargetStyleId = "Heading5",
+                    AllowDirectIndentOverride = false,
+                    AllowDirectFontOverride = false,
+                    AllowDirectSpacingOverride = false,
+                    RequireKeepNext = true,
+                    ExpectedIndent = new ExpectedIndentConfig
+                    {
+                        LeftChars = 0,
+                        FirstLineChars = 0,
+                        RightChars = 0
+                    },
+                    ToleranceTwips = 20
+                },
+                new StyleRuleEntry
+                {
+                    TargetStyleId = "Heading6",
+                    AllowDirectIndentOverride = false,
+                    AllowDirectFontOverride = false,
+                    AllowDirectSpacingOverride = false,
+                    RequireKeepNext = true,
+                    ExpectedIndent = new ExpectedIndentConfig
+                    {
+                        LeftChars = 0,
+                        FirstLineChars = 0,
+                        RightChars = 0
+                    },
+                    ToleranceTwips = 20
                 }
             ]
         }
@@ -135,7 +180,11 @@ public sealed class RulesConfig
     public StructureRuleConfig Structure { get; set; } = new();
     public EmptyParagraphsConfig EmptyParagraphs { get; set; } = new();
     public ParagraphCleanupConfig ParagraphCleanup { get; set; } = new();
+    public HierarchicalBodyConfig HierarchicalBody { get; set; } = new();
     public FiguresRuleConfig Figures { get; set; } = new();
+    public TablesRuleConfig Tables { get; set; } = new();
+    public TextNormalizationConfig TextNormalization { get; set; } = new();
+    public SecurityInspectionConfig Security { get; set; } = new();
 }
 
 public sealed class PseudoIndentRuleConfig
@@ -192,6 +241,8 @@ public sealed class StyleCleanupConfig
     public bool DetectPseudoHeadings { get; set; } = true;
     public bool AutoFixPseudoHeadings { get; set; }
     public double MinHeadingFontSizePt { get; set; } = 12.0;
+    public bool DetectPlainTextNumberedHeadings { get; set; } = true;
+    public bool DetectSubItemHeadings { get; set; } = true;
 
     public bool CleanUnusedAndDuplicateStyles { get; set; } = true;
     public bool AutoFixDuplicateStyles { get; set; } = true;
@@ -207,6 +258,9 @@ public sealed class StructureRuleConfig
 
     public bool DetectMixedHeadingNumbers { get; set; } = true;
     public bool AutoFixMixedHeadingNumbers { get; set; } = true;
+
+    public bool DetectHeadingNumberStyleMismatch { get; set; } = true;
+    public bool AutoFixHeadingNumberStyleMismatch { get; set; } = true;
 
     public bool UnifyBulletLists { get; set; } = true;
     public bool AutoFixBulletLists { get; set; } = true;
@@ -271,4 +325,76 @@ public sealed class TemplateStyleSnapshot
     public double? FontSizePt { get; set; }
     public bool? IsBold { get; set; }
     public string? FontName { get; set; }
+    public string? EastAsiaFontName { get; set; }
+    public string? AsciiFontName { get; set; }
+    public string? ColorHex { get; set; }
+    public int? OutlineLevel { get; set; }
+    public bool CreateIfMissing { get; set; } = true;
+}
+
+public sealed class HierarchicalBodyConfig
+{
+    public bool Enabled { get; set; }
+    public bool AutoFix { get; set; } = true;
+    public bool UseDedicatedBodyStyles { get; set; }
+    public string DedicatedStyleIdPrefix { get; set; } = "BodyLevel";
+    public int BaseLeftChars { get; set; }
+    public int StepLeftCharsPerLevel { get; set; } = 100;
+    public int MaxHeadingLevelForIndent { get; set; } = 4;
+    public int BodyFirstLineChars { get; set; } = 100;
+}
+
+public sealed class TablesRuleConfig
+{
+    public bool Enabled { get; set; } = true;
+    public bool AutoAddMissingCaption { get; set; } = true;
+    public bool ConvertManualCaptionToField { get; set; } = true;
+    public bool AutoUpdateCrossReferences { get; set; } = true;
+    public bool RequireRepeatHeaderRow { get; set; } = true;
+    public bool AutoFixRepeatHeaderRow { get; set; } = true;
+    public int MinRowsForHeaderRepeat { get; set; } = 2;
+    public bool PreventRowSplitAcrossPages { get; set; } = true;
+    public bool AutoFixPreventRowSplit { get; set; } = true;
+    public bool EnforceTableAlignment { get; set; } = true;
+    public bool AutoFixTableAlignment { get; set; } = true;
+    public bool DetectBrokenAndUnreferenced { get; set; } = true;
+
+    public string CaptionPosition { get; set; } = "Above";
+    public string CaptionStyleId { get; set; } = "Caption";
+    public string LabelPrefix { get; set; } = "表 ";
+    public bool IncludeChapterNumber { get; set; } = true;
+    public int ChapterHeadingLevel { get; set; } = 1;
+    public string ChapterSeparator { get; set; } = "-";
+    public string Alignment { get; set; } = "Center";
+    public bool RequireKeepCaptionWithTable { get; set; } = true;
+}
+
+public sealed class TextNormalizationConfig
+{
+    public bool Enabled { get; set; } = true;
+    public bool UnifyPunctuation { get; set; } = true;
+    public bool AutoFixPunctuation { get; set; } = true;
+    public string CommaStyle { get; set; } = "、";
+    public string PeriodStyle { get; set; } = "。";
+
+    public bool NormalizeCharacterWidth { get; set; } = true;
+    public bool AutoFixCharacterWidth { get; set; } = true;
+    public bool ConvertFullWidthAlphanumericToHalfWidth { get; set; } = true;
+    public bool ConvertHalfWidthKatakanaToFullWidth { get; set; } = true;
+
+    public bool TrimTrailingSpaces { get; set; } = true;
+    public bool AutoFixTrailingSpaces { get; set; } = true;
+}
+
+public sealed class SecurityInspectionConfig
+{
+    public bool Enabled { get; set; } = true;
+    public bool InspectMetadata { get; set; } = true;
+    public bool AutoFixMetadata { get; set; }
+    public bool InspectComments { get; set; } = true;
+    public bool AutoFixComments { get; set; }
+    public bool InspectTrackedChanges { get; set; } = true;
+    public bool AutoFixTrackedChanges { get; set; }
+    public bool InspectHiddenText { get; set; } = true;
+    public bool AutoFixHiddenText { get; set; }
 }

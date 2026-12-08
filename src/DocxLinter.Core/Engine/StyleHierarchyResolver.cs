@@ -110,6 +110,9 @@ public sealed class StyleHierarchyResolver
         double fontSizePt = _defaultFontSizePt;
         bool isBold = false;
         string? fontName = _defaultFontName;
+        string? eastAsiaFont = _defaultFontName;
+        string? asciiFont = _defaultFontName;
+        string? colorHex = null;
         int? spacingBefore = _defaultSpacingBeforeTwips;
         int? spacingAfter = _defaultSpacingAfterTwips;
         int leftTwips = _defaultLeftTwips;
@@ -134,8 +137,14 @@ public sealed class StyleHierarchyResolver
                     fontSizePt = hp / 2.0;
                 if (srp.Bold is not null)
                     isBold = srp.Bold.Val?.Value ?? true;
-                var fn = srp.RunFonts?.EastAsia?.Value ?? srp.RunFonts?.Ascii?.Value;
+                var ea = srp.RunFonts?.EastAsia?.Value;
+                var asc = srp.RunFonts?.Ascii?.Value;
+                if (!string.IsNullOrEmpty(ea)) eastAsiaFont = ea;
+                if (!string.IsNullOrEmpty(asc)) asciiFont = asc;
+                var fn = ea ?? asc;
                 if (!string.IsNullOrEmpty(fn)) fontName = fn;
+                if (!string.IsNullOrEmpty(srp.Color?.Val?.Value))
+                    colorHex = srp.Color.Val.Value;
             }
 
             if (style.StyleParagraphProperties is { } spp)
@@ -206,6 +215,9 @@ public sealed class StyleHierarchyResolver
             StyleIsBold = isBold,
             FontName = fontName,
             StyleFontName = fontName,
+            StyleEastAsiaFontName = eastAsiaFont,
+            StyleAsciiFontName = asciiFont,
+            StyleColorHex = colorHex,
             NumId = numId,
             Ilvl = ilvl
         };

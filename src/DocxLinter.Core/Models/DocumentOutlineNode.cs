@@ -4,7 +4,8 @@ public enum OutlineNodeKind
 {
     Document,
     Heading,
-    Figure
+    Figure,
+    Table
 }
 
 public sealed class DocumentOutlineNode

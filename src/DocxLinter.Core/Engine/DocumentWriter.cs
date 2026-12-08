@@ -60,7 +60,7 @@ public sealed class DocumentWriter
                     .Where(d => d.IsSelected && d.CanAutoFix && d.Fix is not null)
                     .ToList();
 
-                fieldsModified = ApplyFixes(mainPart, selected, profile, track, options.AuthorName, appliedFixes);
+                fieldsModified = ApplyFixes(doc, mainPart, selected, profile, track, options.AuthorName, appliedFixes);
                 if (fieldsModified)
                 {
                     SettingsHelper.EnableUpdateFieldsOnOpen(mainPart);
@@ -95,7 +95,8 @@ public sealed class DocumentWriter
                 AppliedFixCount = appliedFixes.Count,
                 ValidationErrorCount = errorMessages.Count,
                 AppliedFixes = appliedFixes,
-                FigureNumberMappings = analysis.FigureMappings
+                FigureNumberMappings = analysis.FigureMappings,
+                TableNumberMappings = analysis.TableMappings
             };
             var json = System.Text.Json.JsonSerializer.Serialize(audit, new System.Text.Json.JsonSerializerOptions
             {
@@ -133,6 +134,7 @@ public sealed class DocumentWriter
     }
 
     private static bool ApplyFixes(
+        WordprocessingDocument doc,
         MainDocumentPart mainPart,
         List<DiagnosticItem> selected,
         LinterProfile profile,
@@ -143,7 +145,31 @@ public sealed class DocumentWriter
         var body = mainPart.Document?.Body;
         if (body is null) return false;
 
+        // 0. Metadata & document-wide security scrubbing before indexing paragraphs
+        foreach (var diag in selected.Where(d => d.PartLocation == "Metadata"))
+        {
+            switch (diag.Fix!.Kind)
+            {
+                case FixKind.ScrubDocumentMetadata:
+                    ApplyScrubDocumentMetadata(doc);
+                    RecordFix(appliedFixes, diag);
+                    break;
+                case FixKind.RemoveExistingComments:
+                    ApplyRemoveExistingComments(mainPart, body);
+                    RecordFix(appliedFixes, diag);
+                    break;
+                case FixKind.AcceptExistingRevisions:
+                    if (!trackChanges)
+                    {
+                        ApplyAcceptExistingRevisions(body);
+                        RecordFix(appliedFixes, diag);
+                    }
+                    break;
+            }
+        }
+
         var bodyParagraphs = body.Descendants<Paragraph>().ToList();
+        var bodyTables = body.Elements<Table>().Where(t => t.Elements<TableRow>().Any()).ToList();
         var numbering = new NumberingResolver(mainPart);
         var styleResolver = new StyleHierarchyResolver(mainPart, numbering);
         var revIdCounter = FindMaxRevisionId(mainPart) + 1;
@@ -171,16 +197,44 @@ public sealed class DocumentWriter
             }
         }
 
-        // 2. Non-structural paragraph fixes (not deleting/inserting/splitting paragraphs)
+        // 2. Non-structural paragraph & table fixes
         var delayedRemovals = new List<(Paragraph Para, int SpacingAfterTwips, DiagnosticItem Diag)>();
         var delayedSplits = new List<(Paragraph Para, DiagnosticItem Diag)>();
         var delayedCaptionInserts = new List<(Paragraph FigPara, DiagnosticItem Diag)>();
+        var delayedTableCaptionInserts = new List<(Table Tbl, DiagnosticItem Diag)>();
 
-        foreach (var diag in selected.Where(d => d.PartLocation != "Style"))
+        foreach (var diag in selected.Where(d => d.PartLocation is not "Style" and not "Metadata"))
         {
+            var fix = diag.Fix!;
+
+            if (fix.Kind == FixKind.InsertMissingTableCaption)
+            {
+                int tblIdx = fix.IntParam1 ?? 0;
+                if (tblIdx >= 1 && tblIdx <= bodyTables.Count)
+                {
+                    delayedTableCaptionInserts.Add((bodyTables[tblIdx - 1], diag));
+                    fieldsModified = true;
+                }
+                continue;
+            }
+
+            if (fix.Kind == FixKind.ConfigureTableLayoutAndHeader)
+            {
+                int tblIdx = fix.IntParam1 ?? 0;
+                if (tblIdx >= 1 && tblIdx <= bodyTables.Count)
+                {
+                    var tbl = bodyTables[tblIdx - 1];
+                    Paragraph? capP = fix.IntParam2 is int cp && cp > 0 && cp <= bodyParagraphs.Count
+                        ? bodyParagraphs[cp - 1]
+                        : null;
+                    ApplyTableLayoutAndHeader(tbl, capP, profile.Rules.Tables, fix.StringParam1 ?? "Center");
+                    RecordFix(appliedFixes, diag);
+                }
+                continue;
+            }
+
             if (diag.ParagraphIndex <= 0 || diag.ParagraphIndex > bodyParagraphs.Count) continue;
             var p = bodyParagraphs[diag.ParagraphIndex - 1];
-            var fix = diag.Fix!;
 
             switch (fix.Kind)
             {
@@ -224,7 +278,22 @@ public sealed class DocumentWriter
 
                 case FixKind.AssignHeadingStyle:
                 case FixKind.AdjustHeadingLevel:
-                    ApplyStyleChange(p, fix.TargetStyleId ?? "Heading1", true, trackChanges, author, ref revIdCounter, revDate);
+                {
+                    var targetHeadingId = fix.TargetStyleId ?? "Heading1";
+                    if (fix.IntParam1 is int lvl && lvl is >= 1 and <= 6)
+                    {
+                        EnsureHeadingStyleExists(mainPart, targetHeadingId, lvl);
+                    }
+                    ApplyStyleChange(p, targetHeadingId, true, trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
+                }
+
+                case FixKind.ApplyHierarchicalBodyStyleAndIndent:
+                    ApplyHierarchicalBody(
+                        mainPart, p, fix.BoolParam1, fix.TargetStyleId,
+                        fix.IntParam1 ?? 0, fix.IntParam2 ?? 100, fix.IntParam3 ?? 1,
+                        styleResolver, trackChanges, author, ref revIdCounter, revDate);
                     RecordFix(appliedFixes, diag);
                     break;
 
@@ -262,10 +331,45 @@ public sealed class DocumentWriter
                         trackChanges, author, ref revIdCounter, revDate);
                     RecordFix(appliedFixes, diag);
                     break;
+
+                case FixKind.ConvertManualTableCaptionToField:
+                    EnsureCaptionStyleExists(mainPart, profile.Rules.Tables.CaptionStyleId);
+                    ConvertParagraphToTableFieldCaption(
+                        p, profile.Rules.Tables, fix.StringParam1 ?? "表 1", fix.StringParam2 ?? "_RefDocxLinterTbl0001",
+                        fix.StringParam3 ?? "", ref nextBookmarkId, trackChanges, author, ref revIdCounter, revDate);
+                    fieldsModified = true;
+                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.NormalizePunctuation:
+                    ApplyTextTransformOutsideFields(
+                        p,
+                        t => TextNormalizer.NormalizePunctuation(t, fix.StringParam1 ?? "、", fix.StringParam2 ?? "。"),
+                        trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.NormalizeCharacterWidth:
+                    ApplyTextTransformOutsideFields(
+                        p,
+                        t => TextNormalizer.NormalizeWidth(t, (fix.IntParam1 ?? 1) != 0, (fix.IntParam2 ?? 1) != 0),
+                        trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.TrimTrailingSpaces:
+                    ApplyTrimTrailingSpaces(p, trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.RemoveHiddenText:
+                    ApplyRemoveHiddenText(p, trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
             }
         }
 
-        // 3. Structural insertions (FIG-01)
+        // 3. Structural insertions (FIG-01 & TBL-01)
         foreach (var (figPara, diag) in delayedCaptionInserts)
         {
             var fix = diag.Fix!;
@@ -288,6 +392,32 @@ public sealed class DocumentWriter
             else
             {
                 figPara.InsertAfterSelf(capPara);
+            }
+            RecordFix(appliedFixes, diag);
+        }
+
+        foreach (var (tbl, diag) in delayedTableCaptionInserts)
+        {
+            var fix = diag.Fix!;
+            EnsureCaptionStyleExists(mainPart, profile.Rules.Tables.CaptionStyleId);
+            var capPara = BuildNewTableCaptionParagraph(
+                profile.Rules.Tables,
+                fix.StringParam1 ?? "表 1",
+                fix.StringParam2 ?? "_RefDocxLinterTbl0001",
+                fix.StringParam3 ?? "[タイトルを入力]",
+                ref nextBookmarkId,
+                trackChanges,
+                author,
+                ref revIdCounter,
+                revDate);
+
+            if (profile.Rules.Tables.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase))
+            {
+                tbl.InsertBeforeSelf(capPara);
+            }
+            else
+            {
+                tbl.InsertAfterSelf(capPara);
             }
             RecordFix(appliedFixes, diag);
         }
@@ -380,20 +510,51 @@ public sealed class DocumentWriter
                 if (tpl is null || string.IsNullOrEmpty(fix.TargetStyleId)) return false;
                 var style = styles.Elements<Style>().FirstOrDefault(s =>
                     string.Equals(s.StyleId?.Value, fix.TargetStyleId, StringComparison.OrdinalIgnoreCase));
-                if (style is null) return false;
+                if (style is null)
+                {
+                    if (!tpl.CreateIfMissing) return false;
+                    style = new Style
+                    {
+                        Type = StyleValues.Paragraph,
+                        StyleId = fix.TargetStyleId,
+                        StyleName = new StyleName { Val = fix.TargetStyleId },
+                        BasedOn = new BasedOn { Val = "Normal" },
+                        PrimaryStyle = new PrimaryStyle()
+                    };
+                    styles.AppendChild(style);
+                }
 
                 style.StyleParagraphProperties ??= new StyleParagraphProperties();
                 var spp = style.StyleParagraphProperties;
 
-                if (tpl.FirstLineChars.HasValue || tpl.LeftChars.HasValue || tpl.HangingTwips.HasValue)
+                if (tpl.KeepNext == true)
+                {
+                    spp.KeepNext = new KeepNext();
+                }
+
+                if (tpl.SpacingBeforeTwips.HasValue || tpl.SpacingAfterTwips.HasValue)
+                {
+                    spp.SpacingBetweenLines ??= new SpacingBetweenLines();
+                    if (tpl.SpacingBeforeTwips.HasValue)
+                        spp.SpacingBetweenLines.Before = tpl.SpacingBeforeTwips.Value.ToString(CultureInfo.InvariantCulture);
+                    if (tpl.SpacingAfterTwips.HasValue)
+                        spp.SpacingBetweenLines.After = tpl.SpacingAfterTwips.Value.ToString(CultureInfo.InvariantCulture);
+                }
+
+                if (tpl.FirstLineChars.HasValue || tpl.LeftChars.HasValue || tpl.HangingTwips.HasValue || tpl.LeftTwips.HasValue || tpl.FirstLineTwips.HasValue)
                 {
                     spp.Indentation ??= new Indentation();
                     if (tpl.LeftChars.HasValue) spp.Indentation.LeftChars = tpl.LeftChars.Value;
+                    if (tpl.LeftTwips.HasValue) spp.Indentation.Left = tpl.LeftTwips.Value.ToString(CultureInfo.InvariantCulture);
                     if (tpl.FirstLineChars.HasValue)
                     {
                         spp.Indentation.FirstLineChars = tpl.FirstLineChars.Value;
                         spp.Indentation.Hanging = null;
                         spp.Indentation.HangingChars = null;
+                    }
+                    if (tpl.FirstLineTwips.HasValue && !tpl.HangingTwips.HasValue)
+                    {
+                        spp.Indentation.FirstLine = tpl.FirstLineTwips.Value.ToString(CultureInfo.InvariantCulture);
                     }
                     if (tpl.HangingTwips.HasValue)
                     {
@@ -403,15 +564,50 @@ public sealed class DocumentWriter
                     }
                 }
 
-                if (tpl.SpacingAfterTwips.HasValue)
+                if (!string.IsNullOrEmpty(tpl.Justification))
                 {
-                    spp.SpacingBetweenLines ??= new SpacingBetweenLines();
-                    spp.SpacingBetweenLines.After = tpl.SpacingAfterTwips.Value.ToString(CultureInfo.InvariantCulture);
+                    spp.Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(tpl.Justification) };
                 }
 
-                if (tpl.KeepNext == true)
+                if (tpl.OutlineLevel.HasValue)
                 {
-                    spp.KeepNext = new KeepNext();
+                    spp.OutlineLevel = new OutlineLevel { Val = tpl.OutlineLevel.Value };
+                }
+
+                if (tpl.FontSizePt.HasValue || tpl.IsBold.HasValue || !string.IsNullOrEmpty(tpl.EastAsiaFontName) || !string.IsNullOrEmpty(tpl.AsciiFontName) || !string.IsNullOrEmpty(tpl.FontName) || !string.IsNullOrEmpty(tpl.ColorHex))
+                {
+                    style.StyleRunProperties ??= new StyleRunProperties();
+                    var srp = style.StyleRunProperties;
+
+                    var ea = tpl.EastAsiaFontName ?? tpl.FontName;
+                    var asc = tpl.AsciiFontName ?? tpl.FontName;
+                    if (!string.IsNullOrEmpty(ea) || !string.IsNullOrEmpty(asc))
+                    {
+                        srp.RunFonts ??= new RunFonts();
+                        if (!string.IsNullOrEmpty(ea)) srp.RunFonts.EastAsia = ea;
+                        if (!string.IsNullOrEmpty(asc))
+                        {
+                            srp.RunFonts.Ascii = asc;
+                            srp.RunFonts.HighAnsi = asc;
+                        }
+                    }
+
+                    if (tpl.IsBold.HasValue)
+                    {
+                        srp.Bold = tpl.IsBold.Value ? new Bold() : new Bold { Val = false };
+                    }
+
+                    if (!string.IsNullOrEmpty(tpl.ColorHex))
+                    {
+                        srp.Color = new Color { Val = tpl.ColorHex };
+                    }
+
+                    if (tpl.FontSizePt.HasValue)
+                    {
+                        var hp = ((int)Math.Round(tpl.FontSizePt.Value * 2.0)).ToString(CultureInfo.InvariantCulture);
+                        srp.FontSize = new FontSize { Val = hp };
+                        srp.FontSizeComplexScript = new FontSizeComplexScript { Val = hp };
+                    }
                 }
                 return true;
             }
@@ -734,6 +930,133 @@ public sealed class DocumentWriter
                 FontSizeComplexScript = new FontSizeComplexScript { Val = "19" }
             }
         });
+    }
+
+    private static void EnsureHeadingStyleExists(MainDocumentPart mainPart, string styleId, int level)
+    {
+        var stylesPart = mainPart.StyleDefinitionsPart ?? mainPart.AddNewPart<StyleDefinitionsPart>();
+        stylesPart.Styles ??= new Styles();
+
+        bool exists = stylesPart.Styles.Elements<Style>().Any(s =>
+            string.Equals(s.StyleId?.Value, styleId, StringComparison.OrdinalIgnoreCase));
+        if (exists) return;
+
+        int halfPoints = level switch
+        {
+            1 => 32, // 16pt
+            2 => 26, // 13pt
+            3 => 23, // 11.5pt
+            _ => 21  // 10.5pt
+        };
+
+        stylesPart.Styles.AppendChild(new Style
+        {
+            Type = StyleValues.Paragraph,
+            StyleId = styleId,
+            StyleName = new StyleName { Val = $"heading {level}" },
+            BasedOn = new BasedOn { Val = "Normal" },
+            PrimaryStyle = new PrimaryStyle(),
+            StyleParagraphProperties = new StyleParagraphProperties
+            {
+                KeepNext = new KeepNext(),
+                OutlineLevel = new OutlineLevel { Val = Math.Clamp(level - 1, 0, 8) }
+            },
+            StyleRunProperties = new StyleRunProperties
+            {
+                Bold = new Bold(),
+                FontSize = new FontSize { Val = halfPoints.ToString(CultureInfo.InvariantCulture) },
+                FontSizeComplexScript = new FontSizeComplexScript { Val = halfPoints.ToString(CultureInfo.InvariantCulture) }
+            }
+        });
+    }
+
+    private static void EnsureBodyLevelStyleExists(
+        MainDocumentPart mainPart,
+        string styleId,
+        int level,
+        int leftChars,
+        int firstLineChars,
+        double fontSizePt)
+    {
+        var stylesPart = mainPart.StyleDefinitionsPart ?? mainPart.AddNewPart<StyleDefinitionsPart>();
+        stylesPart.Styles ??= new Styles();
+
+        bool exists = stylesPart.Styles.Elements<Style>().Any(s =>
+            string.Equals(s.StyleId?.Value, styleId, StringComparison.OrdinalIgnoreCase));
+        if (exists) return;
+
+        var ind = new Indentation
+        {
+            LeftChars = leftChars,
+            Left = OpenXmlHelpers.CharsToTwips(leftChars, fontSizePt).ToString(CultureInfo.InvariantCulture)
+        };
+        if (firstLineChars > 0)
+        {
+            ind.FirstLineChars = firstLineChars;
+            ind.FirstLine = OpenXmlHelpers.CharsToTwips(firstLineChars, fontSizePt).ToString(CultureInfo.InvariantCulture);
+        }
+
+        stylesPart.Styles.AppendChild(new Style
+        {
+            Type = StyleValues.Paragraph,
+            StyleId = styleId,
+            StyleName = new StyleName { Val = $"Body Level {level}" },
+            BasedOn = new BasedOn { Val = "Normal" },
+            PrimaryStyle = new PrimaryStyle(),
+            StyleParagraphProperties = new StyleParagraphProperties
+            {
+                Indentation = ind
+            }
+        });
+    }
+
+    private static void ApplyHierarchicalBody(
+        MainDocumentPart mainPart,
+        Paragraph p,
+        bool useDedicatedStyle,
+        string? targetStyleId,
+        int leftChars,
+        int firstLineChars,
+        int level,
+        StyleHierarchyResolver styleResolver,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        var pPr = EnsurePPr(p);
+        var oldPPr = trackChanges ? SnapshotPPr(pPr) : null;
+        var eff = styleResolver.ResolveStyleOnly(pPr.ParagraphStyleId?.Val?.Value);
+
+        if (useDedicatedStyle && !string.IsNullOrEmpty(targetStyleId))
+        {
+            EnsureBodyLevelStyleExists(mainPart, targetStyleId, level, leftChars, firstLineChars, eff.FontSizePt);
+            pPr.ParagraphStyleId = new ParagraphStyleId { Val = targetStyleId };
+            pPr.Indentation = null;
+        }
+        else
+        {
+            pPr.Indentation ??= new Indentation();
+            pPr.Indentation.Hanging = null;
+            pPr.Indentation.HangingChars = null;
+            pPr.Indentation.LeftChars = leftChars;
+            pPr.Indentation.Left = OpenXmlHelpers.CharsToTwips(leftChars, eff.FontSizePt).ToString(CultureInfo.InvariantCulture);
+            if (firstLineChars > 0)
+            {
+                pPr.Indentation.FirstLineChars = firstLineChars;
+                pPr.Indentation.FirstLine = OpenXmlHelpers.CharsToTwips(firstLineChars, eff.FontSizePt).ToString(CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                pPr.Indentation.FirstLine = "0";
+                pPr.Indentation.FirstLineChars = 0;
+            }
+        }
+
+        if (trackChanges && oldPPr is not null)
+        {
+            SetPPrChange(pPr, oldPPr, author, ref revId, revDate);
+        }
     }
 
     private static Paragraph BuildNewCaptionParagraph(
@@ -1217,6 +1540,397 @@ public sealed class DocumentWriter
                 max = id;
         }
         return max;
+    }
+
+    private static void ApplyScrubDocumentMetadata(WordprocessingDocument doc)
+    {
+        var pkg = doc.PackageProperties;
+        pkg.Creator = "";
+        pkg.LastModifiedBy = "";
+        pkg.Subject = "";
+        pkg.Keywords = "";
+        pkg.Description = "";
+
+        var ext = doc.ExtendedFilePropertiesPart?.Properties;
+        if (ext is not null)
+        {
+            if (ext.Company is not null) ext.Company.Text = "";
+            if (ext.Manager is not null) ext.Manager.Text = "";
+        }
+    }
+
+    private static void ApplyRemoveExistingComments(MainDocumentPart mainPart, Body body)
+    {
+        foreach (var crs in body.Descendants<CommentRangeStart>().ToList()) crs.Remove();
+        foreach (var cre in body.Descendants<CommentRangeEnd>().ToList()) cre.Remove();
+        foreach (var cr in body.Descendants<CommentReference>().ToList())
+        {
+            var parentRun = cr.Parent as Run;
+            cr.Remove();
+            if (parentRun is not null && !parentRun.ChildElements.Any(c => c is not RunProperties))
+                parentRun.Remove();
+        }
+        if (mainPart.WordprocessingCommentsPart is not null)
+        {
+            mainPart.DeletePart(mainPart.WordprocessingCommentsPart);
+        }
+    }
+
+    private static void ApplyAcceptExistingRevisions(Body body)
+    {
+        foreach (var del in body.Descendants<DeletedRun>().ToList()) del.Remove();
+
+        foreach (var ins in body.Descendants<InsertedRun>().ToList())
+        {
+            foreach (var child in ins.ChildElements.ToList())
+            {
+                child.Remove();
+                ins.InsertBeforeSelf(child);
+            }
+            ins.Remove();
+        }
+
+        foreach (var p in body.Descendants<Paragraph>().ToList())
+        {
+            if (p.ParagraphProperties?.ParagraphMarkRunProperties?.Deleted is not null)
+            {
+                p.Remove();
+                continue;
+            }
+            if (p.ParagraphProperties?.ParagraphMarkRunProperties?.Inserted is not null)
+            {
+                p.ParagraphProperties.ParagraphMarkRunProperties.Inserted = null;
+            }
+        }
+
+        foreach (var ppc in body.Descendants<ParagraphPropertiesChange>().ToList()) ppc.Remove();
+        foreach (var rpc in body.Descendants<RunPropertiesChange>().ToList()) rpc.Remove();
+    }
+
+    private static void ApplyRemoveHiddenText(
+        Paragraph p,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        foreach (var run in p.Elements<Run>().ToList())
+        {
+            if (run.RunProperties?.Vanish is { } v && (v.Val is null || v.Val.Value))
+            {
+                if (trackChanges)
+                {
+                    var text = string.Concat(run.Elements<Text>().Select(t => t.Text));
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        var delRun = new Run(new DeletedText(text) { Space = SpaceProcessingModeValues.Preserve });
+                        run.InsertBeforeSelf(new DeletedRun(delRun)
+                        {
+                            Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                            Author = author,
+                            Date = revDate
+                        });
+                    }
+                }
+                run.Remove();
+            }
+        }
+    }
+
+    private static void ApplyTextTransformOutsideFields(
+        Paragraph p,
+        Func<string, string> transform,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        int fieldDepth = 0;
+        foreach (var child in p.ChildElements.ToList())
+        {
+            if (child is not Run run) continue;
+            var fc = run.GetFirstChild<FieldChar>();
+            if (fc?.FieldCharType?.Value == FieldCharValues.Begin) { fieldDepth++; continue; }
+            if (fc?.FieldCharType?.Value == FieldCharValues.End) { if (fieldDepth > 0) fieldDepth--; continue; }
+            if (fieldDepth > 0) continue;
+
+            foreach (var t in run.Elements<Text>().ToList())
+            {
+                var updated = transform(t.Text);
+                if (string.Equals(t.Text, updated, StringComparison.Ordinal)) continue;
+
+                if (trackChanges)
+                {
+                    var rPrDel = run.RunProperties is not null ? (RunProperties)run.RunProperties.CloneNode(true) : null;
+                    var rPrIns = run.RunProperties is not null ? (RunProperties)run.RunProperties.CloneNode(true) : null;
+                    var delInner = new Run(new DeletedText(t.Text) { Space = SpaceProcessingModeValues.Preserve });
+                    if (rPrDel is not null) delInner.RunProperties = rPrDel;
+                    var insInner = new Run(new Text(updated) { Space = SpaceProcessingModeValues.Preserve });
+                    if (rPrIns is not null) insInner.RunProperties = rPrIns;
+
+                    run.InsertBeforeSelf(new DeletedRun(delInner)
+                    {
+                        Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                        Author = author,
+                        Date = revDate
+                    });
+                    run.InsertBeforeSelf(new InsertedRun(insInner)
+                    {
+                        Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                        Author = author,
+                        Date = revDate
+                    });
+                    run.Remove();
+                    break;
+                }
+                else
+                {
+                    t.Text = updated;
+                    t.Space = SpaceProcessingModeValues.Preserve;
+                }
+            }
+        }
+    }
+
+    private static void ApplyTrimTrailingSpaces(
+        Paragraph p,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        var lastRun = p.Elements<Run>().LastOrDefault(r => r.Elements<Text>().Any(t => !string.IsNullOrEmpty(t.Text)));
+        var lastText = lastRun?.Elements<Text>().LastOrDefault(t => !string.IsNullOrEmpty(t.Text));
+        if (lastRun is null || lastText is null) return;
+
+        var trimmed = lastText.Text.TrimEnd(' ', '　');
+        if (trimmed.Length == lastText.Text.Length) return;
+
+        if (trackChanges)
+        {
+            var removed = lastText.Text[trimmed.Length..];
+            lastText.Text = trimmed;
+            lastText.Space = SpaceProcessingModeValues.Preserve;
+            lastRun.InsertAfterSelf(new DeletedRun(new Run(new DeletedText(removed) { Space = SpaceProcessingModeValues.Preserve }))
+            {
+                Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                Author = author,
+                Date = revDate
+            });
+        }
+        else
+        {
+            lastText.Text = trimmed;
+            lastText.Space = SpaceProcessingModeValues.Preserve;
+        }
+    }
+
+    private static Paragraph BuildNewTableCaptionParagraph(
+        TablesRuleConfig cfg,
+        string expectedLabel,
+        string bookmarkName,
+        string titleText,
+        ref int nextBookmarkId,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        var p = new Paragraph();
+        p.ParagraphProperties = new ParagraphProperties
+        {
+            ParagraphStyleId = new ParagraphStyleId { Val = cfg.CaptionStyleId },
+            Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) }
+        };
+
+        if (cfg.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase) && cfg.RequireKeepCaptionWithTable)
+        {
+            p.ParagraphProperties.KeepNext = new KeepNext();
+        }
+
+        if (trackChanges)
+        {
+            p.ParagraphProperties.ParagraphMarkRunProperties = new ParagraphMarkRunProperties
+            {
+                Inserted = new Inserted
+                {
+                    Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                    Author = author,
+                    Date = revDate
+                }
+            };
+        }
+
+        var contentElements = BuildTableCaptionContentElements(cfg, expectedLabel, bookmarkName, titleText, ref nextBookmarkId);
+        if (trackChanges)
+        {
+            var bmStart = contentElements.OfType<BookmarkStart>().FirstOrDefault();
+            var bmEnd = contentElements.OfType<BookmarkEnd>().FirstOrDefault();
+            var ins = new InsertedRun
+            {
+                Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                Author = author,
+                Date = revDate
+            };
+            foreach (var r in contentElements.OfType<Run>()) ins.AppendChild(r);
+            if (bmStart is not null) p.AppendChild(bmStart);
+            p.AppendChild(ins);
+            if (bmEnd is not null) p.AppendChild(bmEnd);
+        }
+        else
+        {
+            foreach (var el in contentElements) p.AppendChild(el);
+        }
+
+        return p;
+    }
+
+    private static void ConvertParagraphToTableFieldCaption(
+        Paragraph p,
+        TablesRuleConfig cfg,
+        string expectedLabel,
+        string bookmarkName,
+        string titleText,
+        ref int nextBookmarkId,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        var oldText = OpenXmlHelpers.GetParagraphPlainText(p);
+        var pPr = EnsurePPr(p);
+        var oldPPr = trackChanges ? SnapshotPPr(pPr) : null;
+        pPr.ParagraphStyleId = new ParagraphStyleId { Val = cfg.CaptionStyleId };
+        pPr.Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) };
+        if (cfg.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase) && cfg.RequireKeepCaptionWithTable)
+        {
+            pPr.KeepNext = new KeepNext();
+        }
+        if (trackChanges && oldPPr is not null)
+            SetPPrChange(pPr, oldPPr, author, ref revId, revDate);
+
+        foreach (var child in p.ChildElements.Where(c => c is not ParagraphProperties).ToList())
+            child.Remove();
+
+        if (trackChanges && !string.IsNullOrEmpty(oldText))
+        {
+            p.AppendChild(new DeletedRun(new Run(new DeletedText(oldText) { Space = SpaceProcessingModeValues.Preserve }))
+            {
+                Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                Author = author,
+                Date = revDate
+            });
+        }
+
+        var elements = BuildTableCaptionContentElements(cfg, expectedLabel, bookmarkName, titleText, ref nextBookmarkId);
+        if (trackChanges)
+        {
+            var bmStart = elements.OfType<BookmarkStart>().FirstOrDefault();
+            var bmEnd = elements.OfType<BookmarkEnd>().FirstOrDefault();
+            var ins = new InsertedRun
+            {
+                Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                Author = author,
+                Date = revDate
+            };
+            foreach (var r in elements.OfType<Run>()) ins.AppendChild(r);
+            if (bmStart is not null) p.AppendChild(bmStart);
+            p.AppendChild(ins);
+            if (bmEnd is not null) p.AppendChild(bmEnd);
+        }
+        else
+        {
+            foreach (var el in elements) p.AppendChild(el);
+        }
+    }
+
+    private static List<OpenXmlElement> BuildTableCaptionContentElements(
+        TablesRuleConfig cfg,
+        string expectedLabel,
+        string bookmarkName,
+        string titleText,
+        ref int nextBookmarkId)
+    {
+        var elements = new List<OpenXmlElement>();
+        string bmId = (nextBookmarkId++).ToString(CultureInfo.InvariantCulture);
+
+        elements.Add(new BookmarkStart { Name = bookmarkName, Id = bmId });
+        elements.Add(new Run(new Text(cfg.LabelPrefix) { Space = SpaceProcessingModeValues.Preserve }));
+
+        if (cfg.IncludeChapterNumber)
+        {
+            string chapCache = "1";
+            string seqCache = "1";
+            var parts = expectedLabel[cfg.LabelPrefix.Length..].Split(cfg.ChapterSeparator);
+            if (parts.Length >= 2)
+            {
+                chapCache = parts[0].Trim();
+                seqCache = parts[1].Trim();
+            }
+
+            elements.AddRange(FieldBuilder.CreateComplexFieldRuns($"STYLEREF {cfg.ChapterHeadingLevel} \\s", chapCache));
+            elements.Add(new Run(new Text(cfg.ChapterSeparator) { Space = SpaceProcessingModeValues.Preserve }));
+            elements.AddRange(FieldBuilder.CreateComplexFieldRuns($"SEQ 表 \\* ARABIC \\s {cfg.ChapterHeadingLevel}", seqCache));
+        }
+        else
+        {
+            string seqCache = expectedLabel[cfg.LabelPrefix.Length..].Trim();
+            elements.AddRange(FieldBuilder.CreateComplexFieldRuns("SEQ 表 \\* ARABIC", seqCache));
+        }
+
+        elements.Add(new BookmarkEnd { Id = bmId });
+        if (!string.IsNullOrWhiteSpace(titleText))
+        {
+            elements.Add(new Run(new Text($" {titleText.Trim()}") { Space = SpaceProcessingModeValues.Preserve }));
+        }
+
+        return elements;
+    }
+
+    private static void ApplyTableLayoutAndHeader(
+        Table tbl,
+        Paragraph? captionPara,
+        TablesRuleConfig cfg,
+        string alignment)
+    {
+        if (cfg.EnforceTableAlignment)
+        {
+            var tblPr = tbl.GetFirstChild<TableProperties>() ?? tbl.PrependChild(new TableProperties());
+            tblPr.TableJustification = new TableJustification
+            {
+                Val = alignment.Trim().ToLowerInvariant() switch
+                {
+                    "center" => TableRowAlignmentValues.Center,
+                    "right" => TableRowAlignmentValues.Right,
+                    _ => TableRowAlignmentValues.Left
+                }
+            };
+        }
+
+        var rows = tbl.Elements<TableRow>().ToList();
+        if (cfg.RequireRepeatHeaderRow && rows.Count >= cfg.MinRowsForHeaderRepeat)
+        {
+            var trPr = rows[0].TableRowProperties ?? rows[0].PrependChild(new TableRowProperties());
+            if (!trPr.Elements<TableHeader>().Any())
+                trPr.PrependChild(new TableHeader());
+        }
+
+        if (cfg.PreventRowSplitAcrossPages)
+        {
+            foreach (var row in rows)
+            {
+                var trPr = row.TableRowProperties ?? row.PrependChild(new TableRowProperties());
+                if (!trPr.Elements<CantSplit>().Any())
+                    trPr.PrependChild(new CantSplit());
+            }
+        }
+
+        if (captionPara is not null &&
+            cfg.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase) &&
+            cfg.RequireKeepCaptionWithTable)
+        {
+            EnsurePPr(captionPara).KeepNext = new KeepNext();
+        }
     }
 
     private static void RecordFix(List<AppliedFixRecord> list, DiagnosticItem diag)

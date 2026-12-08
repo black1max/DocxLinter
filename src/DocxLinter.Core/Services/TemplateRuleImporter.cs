@@ -28,7 +28,13 @@ public static class TemplateRuleImporter
         profile.TemplatePath = Path.GetFileName(templatePath);
         profile.Rules.StyleRules.Clear();
 
-        string[] targetKeys = ["Normal", "Heading1", "Heading2", "Heading3", "Caption"];
+        string[] targetKeys =
+        [
+            "Normal",
+            "Heading1", "Heading2", "Heading3", "Heading4", "Heading5", "Heading6",
+            "Caption",
+            "BodyLevel1", "BodyLevel2", "BodyLevel3", "BodyLevel4", "BodyLevel5", "BodyLevel6"
+        ];
         foreach (var key in targetKeys)
         {
             var actualId = styleResolver.ResolveTargetStyleId(key);
@@ -52,13 +58,23 @@ public static class TemplateRuleImporter
                 Justification = eff.Justification,
                 FontSizePt = eff.StyleFontSizePt,
                 IsBold = eff.StyleIsBold,
-                FontName = eff.StyleFontName
+                FontName = eff.StyleFontName,
+                EastAsiaFontName = eff.StyleEastAsiaFontName,
+                AsciiFontName = eff.StyleAsciiFontName,
+                ColorHex = eff.StyleColorHex,
+                OutlineLevel = eff.OutlineLevel,
+                CreateIfMissing = true
             });
 
             if (key == "Caption")
             {
                 profile.Rules.Figures.CaptionStyleId = actualId;
                 profile.Rules.Figures.Alignment = eff.Justification;
+                continue;
+            }
+
+            if (key.StartsWith("BodyLevel", StringComparison.Ordinal))
+            {
                 continue;
             }
 

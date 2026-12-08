@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Input;
+using DocxLinter.App.Services;
 using DocxLinter.App.ViewModels;
 
 namespace DocxLinter.App.Views;
@@ -11,6 +13,48 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        ViewModel.OutputCompleted += OnOutputCompleted;
+    }
+
+    private void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        var prefs = UserPreferencesService.Load();
+        if (prefs.WindowWidth >= MinWidth) Width = prefs.WindowWidth;
+        if (prefs.WindowHeight >= MinHeight) Height = prefs.WindowHeight;
+        if (prefs.IsMaximized) WindowState = WindowState.Maximized;
+        ViewModel.ApplyPreferences(prefs);
+    }
+
+    private void Window_Closing(object sender, CancelEventArgs e)
+    {
+        var prefs = ViewModel.CapturePreferences();
+        prefs.IsMaximized = WindowState == WindowState.Maximized;
+        if (WindowState == WindowState.Normal)
+        {
+            prefs.WindowWidth = Width;
+            prefs.WindowHeight = Height;
+        }
+        else
+        {
+            prefs.WindowWidth = RestoreBounds.Width;
+            prefs.WindowHeight = RestoreBounds.Height;
+        }
+        UserPreferencesService.Save(prefs);
+    }
+
+    private void OnOutputCompleted(IReadOnlyList<Core.Models.WriteResult> results)
+    {
+        var dlg = new OutputCompleteDialog(results) { Owner = this };
+        dlg.ShowDialog();
+    }
+
+    private void RuleEditorMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new RuleEditorWindow(ViewModel.GetActiveProfileForEditor()) { Owner = this };
+        if (dlg.ShowDialog() == true)
+        {
+            ViewModel.ApplyEditedProfile(dlg.ViewModel.Profile);
+        }
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -18,6 +62,11 @@ public partial class MainWindow : Window
         if (e.Key == Key.F1)
         {
             OpenHelpWindow();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.R && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            RuleEditorMenuItem_Click(sender, e);
             e.Handled = true;
         }
     }

@@ -70,6 +70,12 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _useWordComPageNumbers;
 
     [ObservableProperty]
+    private bool _enableHierarchicalBodyIndent;
+
+    [ObservableProperty]
+    private bool _autoFixHeadingStyles;
+
+    [ObservableProperty]
     private bool _isBusy;
 
     [ObservableProperty]
@@ -82,7 +88,12 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _isDetailPaneVisible = true;
 
     [ObservableProperty]
+    private string? _lastOutputPath;
+
+    [ObservableProperty]
     private string _statusText = "ステータス: 待機中 (.docx ファイルをドラッグ＆ドロップまたは「ファイル追加」してください)";
+
+    public event Action<IReadOnlyList<WriteResult>>? OutputCompleted;
 
     public bool HasSelectedFile => !string.IsNullOrEmpty(SelectedFile);
     public bool HasLoadedFiles => LoadedFiles.Count > 0;
@@ -125,6 +136,9 @@ public sealed partial class MainViewModel : ObservableObject
         IgnoreTables = profile.Options.IgnoreTables;
         IgnoreHeadersAndFooters = profile.Options.IgnoreHeadersAndFooters;
         ProtectDrawingIndent = profile.Options.ProtectParagraphsWithDrawingsFromBodyIndent;
+        EnableHierarchicalBodyIndent = profile.Rules.HierarchicalBody.Enabled;
+        AutoFixHeadingStyles = profile.Rules.StyleCleanup.AutoFixPseudoHeadings ||
+                               profile.Rules.Structure.AutoFixHeadingLevelSkip;
     }
 
     partial void OnSelectedOutlineNodeChanged(OutlineNodeViewModel? value)
@@ -166,6 +180,62 @@ public sealed partial class MainViewModel : ObservableObject
         SelectedPreset = RulePresets[0];
     }
 
+    public LinterProfile GetActiveProfileForEditor() => GetActiveProfile();
+
+    public void ApplyEditedProfile(LinterProfile edited)
+    {
+        var choice = new RulePresetChoice
+        {
+            DisplayName = $"{edited.ProfileName} (カスタム)",
+            LoadedProfile = edited
+        };
+        RulePresets.Add(choice);
+        SelectedPreset = choice;
+        StatusText = $"ステータス: カスタムルール「{edited.ProfileName}」を適用しました。";
+        if (LoadedFiles.Count > 0)
+        {
+            _ = AnalyzeAllAsync();
+        }
+    }
+
+    public void ApplyPreferences(Services.UserPreferences prefs)
+    {
+        if (!string.IsNullOrEmpty(prefs.SelectedPresetName))
+        {
+            var match = RulePresets.FirstOrDefault(p =>
+                string.Equals(p.DisplayName, prefs.SelectedPresetName, StringComparison.Ordinal));
+            if (match is not null) SelectedPreset = match;
+        }
+        if (prefs.SelectedOutputModeIndex >= 0 && prefs.SelectedOutputModeIndex < OutputModes.Count)
+        {
+            SelectedOutputMode = OutputModes[prefs.SelectedOutputModeIndex];
+        }
+        IgnoreTables = prefs.IgnoreTables;
+        IgnoreHeadersAndFooters = prefs.IgnoreHeadersAndFooters;
+        ProtectDrawingIndent = prefs.ProtectDrawingIndent;
+        UseWordComPageNumbers = prefs.UseWordComPageNumbers;
+        EnableHierarchicalBodyIndent = prefs.EnableHierarchicalBodyIndent;
+        AutoFixHeadingStyles = prefs.AutoFixHeadingStyles;
+        IsRibbonExpanded = prefs.IsRibbonExpanded;
+        IsOutlinePaneVisible = prefs.IsOutlinePaneVisible;
+        IsDetailPaneVisible = prefs.IsDetailPaneVisible;
+    }
+
+    public Services.UserPreferences CapturePreferences() => new()
+    {
+        SelectedPresetName = SelectedPreset?.DisplayName,
+        SelectedOutputModeIndex = SelectedOutputMode is not null ? OutputModes.IndexOf(SelectedOutputMode) : 0,
+        IgnoreTables = IgnoreTables,
+        IgnoreHeadersAndFooters = IgnoreHeadersAndFooters,
+        ProtectDrawingIndent = ProtectDrawingIndent,
+        UseWordComPageNumbers = UseWordComPageNumbers,
+        EnableHierarchicalBodyIndent = EnableHierarchicalBodyIndent,
+        AutoFixHeadingStyles = AutoFixHeadingStyles,
+        IsRibbonExpanded = IsRibbonExpanded,
+        IsOutlinePaneVisible = IsOutlinePaneVisible,
+        IsDetailPaneVisible = IsDetailPaneVisible
+    };
+
     private LinterProfile GetActiveProfile()
     {
         LinterProfile profile;
@@ -179,6 +249,13 @@ public sealed partial class MainViewModel : ObservableObject
         profile.Options.IgnoreTables = IgnoreTables;
         profile.Options.IgnoreHeadersAndFooters = IgnoreHeadersAndFooters;
         profile.Options.ProtectParagraphsWithDrawingsFromBodyIndent = ProtectDrawingIndent;
+        profile.Rules.HierarchicalBody.Enabled = EnableHierarchicalBodyIndent;
+        if (AutoFixHeadingStyles)
+        {
+            profile.Rules.StyleCleanup.AutoFixPseudoHeadings = true;
+            profile.Rules.Structure.AutoFixHeadingLevelSkip = true;
+            profile.Rules.Structure.AutoFixHeadingNumberStyleMismatch = true;
+        }
         return profile;
     }
 
@@ -477,21 +554,18 @@ public sealed partial class MainViewModel : ObservableObject
             if (outputs.Count == 1)
             {
                 var r = outputs[0];
+                LastOutputPath = r.OutputPath;
                 StatusText = $"ステータス: 出力完了 -> {Path.GetFileName(r.OutputPath)} (適用 {r.AppliedCount} 件 / XML検証エラー {r.ValidationErrorCount} 件)";
-                MessageBox.Show(
-                    $"出力が完了しました。\n\n出力ファイル: {r.OutputPath}\n適用件数: {r.AppliedCount} 件\nXMLスキーマ検証エラー: {r.ValidationErrorCount} 件",
-                    "DocxLinter",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
             }
-            else
+            else if (outputs.Count > 1)
             {
+                LastOutputPath = outputs[0].OutputPath;
                 StatusText = $"ステータス: {outputs.Count} ファイルの一括出力が完了しました。";
-                MessageBox.Show(
-                    $"{outputs.Count} ファイルの処理が完了しました。",
-                    "DocxLinter",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
+            }
+
+            if (outputs.Count > 0)
+            {
+                OutputCompleted?.Invoke(outputs);
             }
         }
         catch (Exception ex)
@@ -502,6 +576,28 @@ public sealed partial class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+        }
+    }
+
+    [RelayCommand]
+    private void OpenLastOutputFolder()
+    {
+        if (string.IsNullOrEmpty(LastOutputPath))
+        {
+            StatusText = "ステータス: まだ出力ファイルがありません。";
+            return;
+        }
+        if (File.Exists(LastOutputPath))
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{LastOutputPath}\"") { UseShellExecute = true });
+        }
+        else
+        {
+            var dir = Path.GetDirectoryName(LastOutputPath);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dir) { UseShellExecute = true });
+            }
         }
     }
 
@@ -576,7 +672,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         ApplyFilters();
 
-        StatusText = $"ステータス: 解析完了 (全{res.TotalParagraphs}段落 / 図{res.TotalFigures}点 / 違反{res.TotalViolations}件 / 自動修正可能{res.AutoFixableCount}件) [{res.ElapsedMilliseconds} ms]";
+        StatusText = $"ステータス: 解析完了 (全{res.TotalParagraphs}段落 / 図{res.TotalFigures}点 / 表{res.TotalTables}点 / 違反{res.TotalViolations}件 / 自動修正可能{res.AutoFixableCount}件) [{res.ElapsedMilliseconds} ms]";
     }
 
     private void ApplyFilters()

@@ -27,7 +27,18 @@ public enum FixKind
     InsertMissingFigureCaption,
     ConvertManualCaptionToField,
     UpdateOrLinkCrossReference,
-    AlignAndKeepFigureWithCaption
+    AlignAndKeepFigureWithCaption,
+    ApplyHierarchicalBodyStyleAndIndent,
+    InsertMissingTableCaption,
+    ConvertManualTableCaptionToField,
+    ConfigureTableLayoutAndHeader,
+    NormalizePunctuation,
+    NormalizeCharacterWidth,
+    TrimTrailingSpaces,
+    ScrubDocumentMetadata,
+    RemoveExistingComments,
+    AcceptExistingRevisions,
+    RemoveHiddenText
 }
 
 public sealed class PropertyComparison
@@ -56,6 +67,7 @@ public sealed class DiagnosticItem
     public Guid Id { get; set; } = Guid.NewGuid();
     public string FilePath { get; set; } = "";
     public int ParagraphIndex { get; set; }
+    public int? TableIndex { get; set; }
     public int? PageNumber { get; set; }
     public string PartLocation { get; set; } = "Body";
     public string RuleId { get; set; } = "";
@@ -71,7 +83,11 @@ public sealed class DiagnosticItem
     public string LocationLabel =>
         PartLocation == "Style"
             ? "スタイル定義"
-            : PageNumber.HasValue
-                ? $"P.{PageNumber} (#{ParagraphIndex})"
-                : $"段落 {ParagraphIndex}";
+            : PartLocation == "Metadata"
+                ? "文書メタデータ"
+                : PartLocation == "TableElement" && TableIndex.HasValue
+                    ? $"表 #{TableIndex}"
+                    : PageNumber.HasValue
+                        ? $"P.{PageNumber} (#{ParagraphIndex})"
+                        : $"段落 {ParagraphIndex}";
 }

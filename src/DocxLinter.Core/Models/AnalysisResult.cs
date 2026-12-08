@@ -21,10 +21,12 @@ public sealed class AnalysisResult
     public string ProfileName { get; set; } = "";
     public int TotalParagraphs { get; set; }
     public int TotalFigures { get; set; }
+    public int TotalTables { get; set; }
     public long ElapsedMilliseconds { get; set; }
     public List<DiagnosticItem> Diagnostics { get; set; } = [];
     public List<DocumentOutlineNode> OutlineNodes { get; set; } = [];
     public List<FigureMapEntry> FigureMappings { get; set; } = [];
+    public List<FigureMapEntry> TableMappings { get; set; } = [];
 
     public int TotalViolations => Diagnostics.Count;
     public int AutoFixableCount => Diagnostics.Count(d => d.CanAutoFix);
