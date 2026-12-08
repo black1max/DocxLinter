@@ -1,0 +1,45 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+.vs/
+TestResults/
+.nuget/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+publish/
+
+# Security & Privacy Exclusions
+*.pfx
+*.key
+*.cer
+*.pem
+*.crt
+.env
+*.local.*
+*.secret.*
+secrets.json
+remote_settings.json
+logs/
+*.log
+downloaded_images/
+
+# MS Word temporary & DocxLinter output artifacts
+~$*.docx
+~$*.dotx
+~$*.doc
+~WRL*.tmp
+*_cleaned.docx
+*_tracked.docx
+*_commented.docx
+*_audit.json
+*_report.csv
+*_report.html
+*_report.json
+
+# AI Agent Instruction Files
+GEMINI.md
+AGENTS.md
+.agents/

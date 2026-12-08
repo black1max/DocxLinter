@@ -1,0 +1,96 @@
+{
+  "profileName": "日本語技術仕様書・標準ルール",
+  "version": "1.1",
+  "options": {
+    "ignoreTables": true,
+    "ignoreHeadersAndFooters": true,
+    "ignoreTextBoxes": true,
+    "protectParagraphsWithDrawingsFromBodyIndent": true
+  },
+  "rules": {
+    "pseudoIndent": {
+      "enabled": true,
+      "autoFix": true,
+      "detectFullWidthSpace": true,
+      "detectHalfWidthSpace": true,
+      "minHalfWidthSpaces": 2,
+      "detectLeadingTabs": true,
+      "convertToFirstLineChars": 100
+    },
+    "styleRules": [
+      {
+        "targetStyleId": "Normal",
+        "allowDirectIndentOverride": false,
+        "allowDirectFontOverride": true,
+        "allowDirectSpacingOverride": false,
+        "expectedIndent": {
+          "leftChars": 0,
+          "firstLineChars": 100,
+          "rightChars": 0
+        },
+        "toleranceTwips": 20
+      },
+      {
+        "targetStyleId": "Heading1",
+        "allowDirectIndentOverride": false,
+        "allowDirectFontOverride": false,
+        "allowDirectSpacingOverride": false,
+        "requireKeepNext": true,
+        "expectedIndent": {
+          "leftChars": 0,
+          "firstLineChars": 0
+        },
+        "toleranceTwips": 20
+      },
+      {
+        "targetStyleId": "Heading2",
+        "allowDirectIndentOverride": false,
+        "allowDirectFontOverride": false,
+        "allowDirectSpacingOverride": false,
+        "requireKeepNext": true,
+        "expectedIndent": {
+          "leftChars": 0,
+          "firstLineChars": 0
+        },
+        "toleranceTwips": 20
+      },
+      {
+        "targetStyleId": "Heading3",
+        "allowDirectIndentOverride": false,
+        "allowDirectFontOverride": false,
+        "allowDirectSpacingOverride": false,
+        "requireKeepNext": true,
+        "expectedIndent": {
+          "leftChars": 0,
+          "firstLineChars": 0
+        },
+        "toleranceTwips": 20
+      }
+    ],
+    "emptyParagraphs": {
+      "enabled": true,
+      "maxConsecutiveAllowed": 1,
+      "autoFix": true,
+      "replacementSpacingAfterTwips": 120
+    },
+    "figures": {
+      "enabled": true,
+      "autoAddMissingCaption": true,
+      "convertManualCaptionToField": true,
+      "autoUpdateCrossReferences": true,
+      "alignAndKeepTogether": true,
+      "autoFixAlignAndKeepTogether": true,
+      "detectBrokenAndUnreferenced": true,
+      "captionPosition": "Below",
+      "captionStyleId": "Caption",
+      "labelPrefix": "図 ",
+      "includeChapterNumber": true,
+      "chapterHeadingLevel": 1,
+      "chapterSeparator": "-",
+      "alignment": "Center",
+      "requireKeepWithNext": true,
+      "minImageWidthPt": 50,
+      "minImageHeightPt": 50
+    }
+  }
+}

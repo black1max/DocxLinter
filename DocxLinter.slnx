@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DocxLinter.Core/DocxLinter.Core.csproj" />
+    <Project Path="src/DocxLinter.Cli/DocxLinter.Cli.csproj" />
+    <Project Path="src/DocxLinter.App/DocxLinter.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DocxLinter.Tests/DocxLinter.Tests.csproj" />
+  </Folder>
+</Solution>

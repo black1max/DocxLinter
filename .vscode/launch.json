@@ -1,0 +1,51 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "DocxLinter (WPF GUI)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build-app",
+      "program": "${workspaceFolder}/src/DocxLinter.App/bin/Debug/net10.0-windows/DocxLinter.App.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}/src/DocxLinter.App/bin/Debug/net10.0-windows",
+      "console": "internalConsole",
+      "stopAtEntry": false
+    },
+    {
+      "name": "DocxLinter.Cli (対象ファイルを解析)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build-cli",
+      "program": "${workspaceFolder}/src/DocxLinter.Cli/bin/Debug/net10.0/DocxLinter.Cli.dll",
+      "args": [
+        "analyze",
+        "${input:targetDocxPath}"
+      ],
+      "cwd": "${workspaceFolder}/src/DocxLinter.Cli/bin/Debug/net10.0",
+      "console": "integratedTerminal",
+      "stopAtEntry": false
+    },
+    {
+      "name": "DocxLinter.Cli (取扱説明書表示)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build-cli",
+      "program": "${workspaceFolder}/src/DocxLinter.Cli/bin/Debug/net10.0/DocxLinter.Cli.dll",
+      "args": [
+        "manual"
+      ],
+      "cwd": "${workspaceFolder}/src/DocxLinter.Cli/bin/Debug/net10.0",
+      "console": "integratedTerminal",
+      "stopAtEntry": false
+    }
+  ],
+  "inputs": [
+    {
+      "id": "targetDocxPath",
+      "type": "promptString",
+      "description": "解析する .docx ファイルのパスを入力してください",
+      "default": "C:\\Users\\<ユーザー名>\\Documents\\sample.docx"
+    }
+  ]
+}

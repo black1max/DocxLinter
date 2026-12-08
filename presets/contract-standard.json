@@ -1,0 +1,44 @@
+{
+  "profileName": "契約書・規程文書ルール",
+  "version": "1.1",
+  "options": {
+    "ignoreTables": false,
+    "ignoreHeadersAndFooters": true,
+    "ignoreTextBoxes": true,
+    "protectParagraphsWithDrawingsFromBodyIndent": true
+  },
+  "rules": {
+    "pseudoIndent": {
+      "enabled": true,
+      "autoFix": true,
+      "detectFullWidthSpace": true,
+      "detectHalfWidthSpace": true,
+      "minHalfWidthSpaces": 2,
+      "detectLeadingTabs": true,
+      "convertToFirstLineChars": 100
+    },
+    "styleRules": [
+      {
+        "targetStyleId": "Normal",
+        "allowDirectIndentOverride": false,
+        "allowDirectFontOverride": false,
+        "allowDirectSpacingOverride": false,
+        "expectedIndent": {
+          "leftChars": 0,
+          "firstLineChars": 100,
+          "rightChars": 0
+        },
+        "toleranceTwips": 10
+      }
+    ],
+    "emptyParagraphs": {
+      "enabled": true,
+      "maxConsecutiveAllowed": 0,
+      "autoFix": true,
+      "replacementSpacingAfterTwips": 100
+    },
+    "figures": {
+      "enabled": false
+    }
+  }
+}

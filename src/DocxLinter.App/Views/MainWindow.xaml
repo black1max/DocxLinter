@@ -1,0 +1,571 @@
+<Window x:Class="DocxLinter.App.Views.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:DocxLinter.App.ViewModels"
+        xmlns:conv="clr-namespace:DocxLinter.App.Converters"
+        Title="DocxLinter - DOCX 書式校正・自動整形ツール"
+        Icon="pack://application:,,,/Assets/app.ico"
+        Width="1280" Height="820"
+        MinWidth="980" MinHeight="640"
+        AllowDrop="True"
+        Drop="Window_Drop"
+        DragOver="Window_DragOver"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        FontFamily="Yu Gothic UI, Meiryo UI, Segoe UI"
+        Background="#F8FAFC">
+    <Window.DataContext>
+        <vm:MainViewModel />
+    </Window.DataContext>
+
+    <Window.Resources>
+        <conv:SeverityToBrushConverter x:Key="SeverityToBrush" />
+        <conv:SeverityToBackgroundConverter x:Key="SeverityToBg" />
+        <conv:InverseBoolConverter x:Key="InverseBool" />
+        <conv:FileNameConverter x:Key="FileNameConv" />
+        <conv:BoolToVisibilityConverter x:Key="BoolToVis" />
+        <conv:BoolToGridLengthConverter x:Key="BoolToGridLen" />
+        <conv:BoolToDoubleConverter x:Key="BoolToDbl" />
+        <conv:RibbonExpandGlyphConverter x:Key="RibbonGlyph" />
+    </Window.Resources>
+
+    <Window.InputBindings>
+        <KeyBinding Key="O" Modifiers="Control" Command="{Binding AddFilesCommand}" />
+        <KeyBinding Key="O" Modifiers="Control+Shift" Command="{Binding AddFolderCommand}" />
+        <KeyBinding Key="W" Modifiers="Control" Command="{Binding CloseSelectedFileCommand}" />
+        <KeyBinding Key="W" Modifiers="Control+Shift" Command="{Binding CloseAllFilesCommand}" />
+        <KeyBinding Key="S" Modifiers="Control" Command="{Binding ExecuteOutputCommand}" />
+        <KeyBinding Key="F5" Command="{Binding AnalyzeAllCommand}" />
+        <KeyBinding Key="F1" Modifiers="Control" Command="{Binding ToggleRibbonCommand}" />
+    </Window.InputBindings>
+
+    <DockPanel>
+        <!-- Windows Standard Main Menu -->
+        <Menu DockPanel.Dock="Top" Style="{StaticResource MainMenuStyle}">
+            <MenuItem Header="ファイル(_F)">
+                <MenuItem Header="ファイルを追加(_O)..." InputGestureText="Ctrl+O" Command="{Binding AddFilesCommand}" />
+                <MenuItem Header="フォルダーから追加(_D)..." InputGestureText="Ctrl+Shift+O" Command="{Binding AddFolderCommand}" />
+                <MenuItem Header="サンプル文書を生成(_G)..." Command="{Binding GenerateSampleCommand}" />
+                <Separator />
+                <MenuItem Header="整形・レポート出力を実行(_S)" InputGestureText="Ctrl+S" Command="{Binding ExecuteOutputCommand}" />
+                <Separator />
+                <MenuItem Header="現在のファイルを閉じる(_C)" InputGestureText="Ctrl+W" Command="{Binding CloseSelectedFileCommand}" />
+                <MenuItem Header="すべてのファイルを閉じる(_A)" InputGestureText="Ctrl+Shift+W" Command="{Binding CloseAllFilesCommand}" />
+                <Separator />
+                <MenuItem Header="終了(_X)" InputGestureText="Alt+F4" Click="ExitMenuItem_Click" />
+            </MenuItem>
+
+            <MenuItem Header="編集(_E)">
+                <MenuItem Header="自動修正項目をすべて選択(_A)" Command="{Binding SelectAllDiagnosticsCommand}" />
+                <MenuItem Header="すべての選択を解除(_N)" Command="{Binding DeselectAllDiagnosticsCommand}" />
+                <Separator />
+                <MenuItem Header="絞り込みフィルタをリセット(_R)" Command="{Binding ResetOutlineFilterCommand}" />
+            </MenuItem>
+
+            <MenuItem Header="解析・出力(_A)">
+                <MenuItem Header="解析を実行(_R)" InputGestureText="F5" Command="{Binding AnalyzeAllCommand}" />
+                <Separator />
+                <MenuItem Header="出力モードの選択(_M)">
+                    <MenuItem Header="クリーン整形出力 (.docx)" Command="{Binding SelectOutputModeCommand}" CommandParameter="Clean" />
+                    <MenuItem Header="変更履歴付き出力 (Track Changes)" Command="{Binding SelectOutputModeCommand}" CommandParameter="TrackChanges" />
+                    <MenuItem Header="コメント指摘のみ出力 (非改変)" Command="{Binding SelectOutputModeCommand}" CommandParameter="CommentsOnly" />
+                    <Separator />
+                    <MenuItem Header="診断レポート出力 (CSV)" Command="{Binding SelectOutputModeCommand}" CommandParameter="Csv" />
+                    <MenuItem Header="診断レポート出力 (HTML)" Command="{Binding SelectOutputModeCommand}" CommandParameter="Html" />
+                    <MenuItem Header="診断レポート出力 (JSON)" Command="{Binding SelectOutputModeCommand}" CommandParameter="Json" />
+                </MenuItem>
+                <Separator />
+                <MenuItem Header="選択箇所を Word で開く(_W)" Command="{Binding OpenInWordCommand}" IsEnabled="{Binding IsWordComAvailable}" />
+            </MenuItem>
+
+            <MenuItem Header="ルール(_R)">
+                <MenuItem Header="ルール JSON を読み込む(_L)..." Command="{Binding LoadRuleJsonCommand}" />
+                <MenuItem Header="基準テンプレート (.dotx / .docx) から取込(_I)..." Command="{Binding ImportTemplateCommand}" />
+                <MenuItem Header="現在のルールを JSON 保存(_S)..." Command="{Binding SaveCurrentRuleJsonCommand}" />
+            </MenuItem>
+
+            <MenuItem Header="表示(_V)">
+                <MenuItem Header="リボンを展開して表示(_R)" InputGestureText="Ctrl+F1" IsCheckable="True" IsChecked="{Binding IsRibbonExpanded}" />
+                <Separator />
+                <MenuItem Header="文書構造ツリーを表示(_T)" IsCheckable="True" IsChecked="{Binding IsOutlinePaneVisible}" />
+                <MenuItem Header="詳細・Before/After パネルを表示(_D)" IsCheckable="True" IsChecked="{Binding IsDetailPaneVisible}" />
+            </MenuItem>
+
+            <MenuItem Header="ヘルプ(_H)">
+                <MenuItem Header="取扱説明書を表示(_M)" InputGestureText="F1" Click="HelpButton_Click" />
+                <Separator />
+                <MenuItem Header="バージョン情報(_A)..." Click="AboutMenuItem_Click" />
+            </MenuItem>
+        </Menu>
+
+        <!-- Word-Style Ribbon Container -->
+        <Border DockPanel.Dock="Top" Background="{StaticResource RibbonSurfaceBrush}" BorderBrush="{StaticResource RibbonBorderBrush}" BorderThickness="0,0,0,1">
+            <Grid>
+                <TabControl x:Name="RibbonTabControl"
+                            BorderThickness="0"
+                            Background="{StaticResource RibbonSurfaceBrush}"
+                            Padding="0">
+                    <TabControl.Template>
+                        <ControlTemplate TargetType="TabControl">
+                            <DockPanel>
+                                <!-- Tab Header Strip + Right Active File Badge & Collapse Button -->
+                                <Border DockPanel.Dock="Top" Background="{StaticResource RibbonStripBrush}" BorderBrush="{StaticResource RibbonBorderBrush}" BorderThickness="0,0,0,1">
+                                    <DockPanel>
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                                            <Border Background="#E2E8F0" CornerRadius="10" Padding="8,2" Margin="0,0,6,0"
+                                                    Visibility="{Binding HasSelectedFile, Converter={StaticResource BoolToVis}}">
+                                                <TextBlock Text="{Binding SelectedFile, Converter={StaticResource FileNameConv}}"
+                                                           FontSize="11.5" Foreground="#334155" FontWeight="SemiBold" />
+                                            </Border>
+                                            <Button Content="{Binding IsRibbonExpanded, Converter={StaticResource RibbonGlyph}}"
+                                                    Command="{Binding ToggleRibbonCommand}"
+                                                    Width="26" Height="24" Padding="0" Margin="0"
+                                                    Background="Transparent" BorderBrush="Transparent"
+                                                    FontSize="12" Foreground="#475569"
+                                                    ToolTip="リボンの折りたたみ / 展開 (Ctrl+F1)" />
+                                        </StackPanel>
+                                        <Image DockPanel.Dock="Left"
+                                               Source="pack://application:,,,/Assets/app.png"
+                                               Width="20" Height="20"
+                                               RenderOptions.BitmapScalingMode="HighQuality"
+                                               Margin="10,0,4,0"
+                                               VerticalAlignment="Center" />
+                                        <TabPanel IsItemsHost="True" Margin="4,0,0,0" />
+                                    </DockPanel>
+                                </Border>
+
+                                <!-- Collapsible Ribbon Content Area -->
+                                <Border Background="{StaticResource RibbonSurfaceBrush}"
+                                        Visibility="{Binding IsRibbonExpanded, Converter={StaticResource BoolToVis}}"
+                                        MinHeight="88" Padding="6,2,6,4">
+                                    <ContentPresenter ContentSource="SelectedContent" />
+                                </Border>
+                            </DockPanel>
+                        </ControlTemplate>
+                    </TabControl.Template>
+
+                    <!-- Tab 1: ホーム -->
+                    <TabItem Header="ホーム" Style="{StaticResource RibbonTabItemStyle}" PreviewMouseLeftButtonDown="RibbonTabItem_PreviewMouseLeftButtonDown">
+                        <StackPanel Orientation="Horizontal">
+                            <!-- Group: ファイル -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="ファイル" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding AddFilesCommand}" ToolTip="解析対象の .docx ファイルを追加 (Ctrl+O)">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M18,20H6V4H13V9H18V20M12,11L8,15H11V19H13V15H16L12,11Z"
+                                                      Fill="#0F766E" Width="20" Height="20" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="ファイル追加" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding CloseSelectedFileCommand}" ToolTip="現在選択中のファイルを閉じる (Ctrl+W)">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"
+                                                      Fill="#DC2626" Width="18" Height="18" Stretch="Uniform" Margin="0,1,0,5" />
+                                                <TextBlock Text="閉じる" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <StackPanel Margin="4,0,0,0" VerticalAlignment="Center">
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                <TextBlock Text="対象:" VerticalAlignment="Center" Foreground="#475569" FontSize="11.5" Margin="0,0,4,0" />
+                                                <ComboBox Width="185" Height="24" ItemsSource="{Binding LoadedFiles}" SelectedItem="{Binding SelectedFile}"
+                                                          ToolTip="{Binding SelectedFile}">
+                                                    <ComboBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Converter={StaticResource FileNameConv}}" ToolTip="{Binding}" />
+                                                        </DataTemplate>
+                                                    </ComboBox.ItemTemplate>
+                                                </ComboBox>
+                                                <Button Content="×" Width="24" Height="24" Padding="0" Margin="3,0,0,0"
+                                                        Command="{Binding CloseSelectedFileCommand}"
+                                                        ToolTip="現在のファイルを閉じる (Ctrl+W)"
+                                                        FontWeight="Bold" Foreground="#DC2626" />
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button Content="フォルダー追加" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding AddFolderCommand}" />
+                                                <Button Content="サンプル生成" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding GenerateSampleCommand}" />
+                                                <Button Content="すべて閉じる" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding CloseAllFilesCommand}" Foreground="#B91C1C" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- Group: 解析 -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="解析・選択" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Style="{StaticResource RibbonPrimaryLargeButtonStyle}" Command="{Binding AnalyzeAllCommand}"
+                                                IsEnabled="{Binding IsBusy, Converter={StaticResource InverseBool}}" ToolTip="書式解析を実行 (F5)">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z"
+                                                      Fill="#FFFFFF" Width="20" Height="20" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="解析実行" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <StackPanel Margin="4,0,0,0" VerticalAlignment="Center">
+                                            <Button Content="自動修正を全選択" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding SelectAllDiagnosticsCommand}" />
+                                            <Button Content="選択をすべて解除" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding DeselectAllDiagnosticsCommand}" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- Group: 出力 -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="整形出力" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <StackPanel Margin="0,0,6,0" VerticalAlignment="Center">
+                                            <TextBlock Text="出力モード:" FontSize="11.5" Foreground="#475569" Margin="2,0,0,3" />
+                                            <ComboBox Width="210" Height="26" ItemsSource="{Binding OutputModes}" SelectedItem="{Binding SelectedOutputMode}" />
+                                        </StackPanel>
+                                        <Button Style="{StaticResource RibbonSuccessLargeButtonStyle}" Command="{Binding ExecuteOutputCommand}"
+                                                IsEnabled="{Binding IsBusy, Converter={StaticResource InverseBool}}" ToolTip="選択したモードで出力を実行 (Ctrl+S)">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M15,9H5V5H15M12,19A3,3 0 0,1 9,16A3,3 0 0,1 12,13A3,3 0 0,1 15,16A3,3 0 0,1 12,19M17,3H5C3.89,3 3,3.9 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V7L17,3Z"
+                                                      Fill="#FFFFFF" Width="20" Height="20" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="整形出力" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- Group: Word連携 -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}" BorderThickness="0">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="Word連携" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding OpenInWordCommand}"
+                                            IsEnabled="{Binding IsWordComAvailable}" ToolTip="選択中の問題箇所を外部アプリ (Word) で開く">
+                                        <StackPanel HorizontalAlignment="Center">
+                                            <Path Data="M14,3V5H17.59L7.76,14.83L9.17,16.24L19,6.41V10H21V3M19,19H5V5H12V3H5C3.89,3 3,3.9 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V12H19V19Z"
+                                                  Fill="#0F766E" Width="19" Height="19" Stretch="Uniform" Margin="0,0,0,4" />
+                                            <TextBlock Text="Wordで開く" HorizontalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
+                    </TabItem>
+
+                    <!-- Tab 2: ルール・検査設定 -->
+                    <TabItem Header="ルール・検査設定" Style="{StaticResource RibbonTabItemStyle}" PreviewMouseLeftButtonDown="RibbonTabItem_PreviewMouseLeftButtonDown">
+                        <StackPanel Orientation="Horizontal">
+                            <!-- Group: ルールプロファイル -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="ルールプロファイル" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <StackPanel Margin="0,0,8,0" VerticalAlignment="Center">
+                                            <TextBlock Text="適用ルール:" FontSize="11.5" Foreground="#475569" Margin="2,0,0,3" />
+                                            <ComboBox Width="230" Height="26" ItemsSource="{Binding RulePresets}" SelectedItem="{Binding SelectedPreset}" />
+                                        </StackPanel>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding LoadRuleJsonCommand}">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M13,9V3.5L18.5,9H13Z"
+                                                      Fill="#0F766E" Width="19" Height="19" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="JSON読込" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding ImportTemplateCommand}">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M19,3H5C3.89,3 3,3.89 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V5C21,3.89 20.1,3 19,3M19,19H5V5H19V19M17,17H7V15H17V17M17,13H7V11H17V13M17,9H7V7H17V9Z"
+                                                      Fill="#059669" Width="19" Height="19" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="テンプレート取込" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding SaveCurrentRuleJsonCommand}">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M15,9H5V5H15M12,19A3,3 0 0,1 9,16A3,3 0 0,1 12,13A3,3 0 0,1 15,16A3,3 0 0,1 12,19M17,3H5C3.89,3 3,3.9 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V7L17,3Z"
+                                                      Fill="#475569" Width="19" Height="19" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="JSON保存" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- Group: 解析範囲・保護オプション -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}" BorderThickness="0">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="解析範囲・保護オプション" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <Grid VerticalAlignment="Center" Margin="4,0">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <CheckBox Grid.Row="0" Grid.Column="0" Content="表(Table)内を除外" IsChecked="{Binding IgnoreTables}" Margin="0,2,18,4" />
+                                        <CheckBox Grid.Row="1" Grid.Column="0" Content="ヘッダー/フッターを除外" IsChecked="{Binding IgnoreHeadersAndFooters}" Margin="0,2,18,2" />
+                                        <CheckBox Grid.Row="0" Grid.Column="1" Content="図を含む段落の本文インデントを保護" IsChecked="{Binding ProtectDrawingIndent}" Margin="0,2,8,4" />
+                                        <CheckBox Grid.Row="1" Grid.Column="1" Content="Word COMでページ番号を取得 (オプション)" IsChecked="{Binding UseWordComPageNumbers}" IsEnabled="{Binding IsWordComAvailable}" Margin="0,2,8,2" />
+                                    </Grid>
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
+                    </TabItem>
+
+                    <!-- Tab 3: 校閲・フィルタ -->
+                    <TabItem Header="校閲・フィルタ" Style="{StaticResource RibbonTabItemStyle}" PreviewMouseLeftButtonDown="RibbonTabItem_PreviewMouseLeftButtonDown">
+                        <StackPanel Orientation="Horizontal">
+                            <!-- Group: 出力モード クイック切替 -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="出力モード クイック切替" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding SelectOutputModeCommand}" CommandParameter="Clean">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M9,16.17L4.83,12L3.41,13.41L9,19L21,7L19.59,5.59L9,16.17Z"
+                                                      Fill="#059669" Width="18" Height="18" Stretch="Uniform" Margin="0,1,0,5" />
+                                                <TextBlock Text="クリーン整形" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding SelectOutputModeCommand}" CommandParameter="TrackChanges">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M3,17.25V21H6.75L17.81,9.94L14.06,6.19L3,17.25M20.71,7.04C21.1,6.65 21.1,6 20.71,5.63L18.37,3.29C18,2.9 17.35,2.9 16.96,3.29L15.13,5.12L18.88,8.87L20.71,7.04Z"
+                                                      Fill="#D97706" Width="18" Height="18" Stretch="Uniform" Margin="0,1,0,5" />
+                                                <TextBlock Text="変更履歴付き" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding SelectOutputModeCommand}" CommandParameter="CommentsOnly">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M20,2H4A2,2 0 0,0 2,4V22L6,18H20A2,2 0 0,0 22,16V4A2,2 0 0,0 20,2Z"
+                                                      Fill="#2563EB" Width="18" Height="18" Stretch="Uniform" Margin="0,1,0,5" />
+                                                <TextBlock Text="コメント指摘" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding SelectOutputModeCommand}" CommandParameter="Html">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M13,9H18.5L13,3.5V9M6,2H14L20,8V20A2,2 0 0,1 18,22H6C4.89,22 4,21.1 4,20V4C4,2.89 4.89,2 6,2Z"
+                                                      Fill="#475569" Width="18" Height="18" Stretch="Uniform" Margin="0,1,0,5" />
+                                                <TextBlock Text="HTMLレポート" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Command="{Binding SelectOutputModeCommand}" CommandParameter="Csv">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M18,20H6V4H13V9H18V20M8,12V14H16V12H8M8,16V18H13V16H8Z"
+                                                      Fill="#475569" Width="18" Height="18" Stretch="Uniform" Margin="0,1,0,5" />
+                                                <TextBlock Text="CSVレポート" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- Group: 絞り込み・一括選択 -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}" BorderThickness="0">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="問題の絞り込み・選択" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <StackPanel Margin="0,0,8,0" VerticalAlignment="Center">
+                                            <TextBlock Text="ルール絞り込み:" FontSize="11.5" Foreground="#475569" Margin="2,0,0,3" />
+                                            <ComboBox Width="130" Height="26" ItemsSource="{Binding RuleIdsInResult}" SelectedItem="{Binding SelectedRuleFilter}" />
+                                        </StackPanel>
+                                        <Button Content="すべて選択" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding SelectAllDiagnosticsCommand}" />
+                                        <Button Content="すべて解除" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding DeselectAllDiagnosticsCommand}" />
+                                        <Button Content="フィルタ解除" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding ResetOutlineFilterCommand}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
+                    </TabItem>
+
+                    <!-- Tab 4: 表示・ヘルプ -->
+                    <TabItem Header="表示・ヘルプ" Style="{StaticResource RibbonTabItemStyle}" PreviewMouseLeftButtonDown="RibbonTabItem_PreviewMouseLeftButtonDown">
+                        <StackPanel Orientation="Horizontal">
+                            <!-- Group: ペイン表示 -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="ペイン・リボン表示" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel VerticalAlignment="Center" Margin="4,0">
+                                        <CheckBox Content="文書構造ツリーを表示 (左ペイン)" IsChecked="{Binding IsOutlinePaneVisible}" Margin="0,2,8,4" />
+                                        <CheckBox Content="詳細・Before/After パネルを表示 (下ペイン)" IsChecked="{Binding IsDetailPaneVisible}" Margin="0,2,8,2" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- Group: ヘルプ -->
+                            <Border Style="{StaticResource RibbonGroupBorderStyle}" BorderThickness="0">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Bottom" Text="ヘルプ・サポート" Style="{StaticResource RibbonGroupTitleStyle}" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Click="HelpButton_Click" ToolTip="取扱説明書 (docs\USER_MANUAL.md) を開く (F1)">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M11,18H13V16H11V18M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M12,20C7.59,20 4,16.41 4,12C4,7.59 7.59,4 12,4C16.41,4 20,7.59 20,12C20,16.41 16.41,20 12,20M12,6A4,4 0 0,0 8,10H10A2,2 0 0,1 12,8A2,2 0 0,1 14,10C14,12 11,11.75 11,15H13C13,12.75 16,12.5 16,10A4,4 0 0,0 12,6Z"
+                                                      Fill="#0F766E" Width="20" Height="20" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="取扱説明書 (F1)" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource RibbonLargeButtonStyle}" Click="AboutMenuItem_Click">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Path Data="M11,9H13V7H11M12,20C7.59,20 4,16.41 4,12C4,7.59 7.59,4 12,4C16.41,4 20,7.59 20,12C20,16.41 16.41,20 12,20M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M11,17H13V11H11V17Z"
+                                                      Fill="#475569" Width="20" Height="20" Stretch="Uniform" Margin="0,0,0,4" />
+                                                <TextBlock Text="バージョン情報" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
+                    </TabItem>
+                </TabControl>
+            </Grid>
+        </Border>
+
+        <!-- Bottom Status Bar -->
+        <StatusBar DockPanel.Dock="Bottom" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="8,4">
+            <StatusBarItem>
+                <TextBlock Text="{Binding StatusText}" Foreground="#1E293B" FontWeight="Medium" />
+            </StatusBarItem>
+        </StatusBar>
+
+        <!-- Main 3-Pane Workspace -->
+        <Grid Margin="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="{Binding IsOutlinePaneVisible, Converter={StaticResource BoolToGridLen}, ConverterParameter=290}"
+                                  MinWidth="{Binding IsOutlinePaneVisible, Converter={StaticResource BoolToDbl}, ConverterParameter=200}" />
+                <ColumnDefinition Width="{Binding IsOutlinePaneVisible, Converter={StaticResource BoolToGridLen}, ConverterParameter=6}" />
+                <ColumnDefinition Width="*" MinWidth="450" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Pane: Document Structure Tree -->
+            <Border Grid.Column="0" Background="#FFFFFF" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4"
+                    Visibility="{Binding IsOutlinePaneVisible, Converter={StaticResource BoolToVis}}">
+                <DockPanel>
+                    <Border DockPanel.Dock="Top" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="10,7">
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Content="すべて表示" Padding="6,2" FontSize="11" Command="{Binding ResetOutlineFilterCommand}" />
+                            <TextBlock Text="文書構造ツリー (アウトライン / 図)" FontWeight="SemiBold" Foreground="#1E293B" VerticalAlignment="Center" />
+                        </DockPanel>
+                    </Border>
+                    <TreeView ItemsSource="{Binding OutlineNodes}"
+                              SelectedItemChanged="OutlineTree_SelectedItemChanged"
+                              BorderThickness="0" Padding="4">
+                        <TreeView.ItemContainerStyle>
+                            <Style TargetType="TreeViewItem">
+                                <Setter Property="IsExpanded" Value="True" />
+                            </Style>
+                        </TreeView.ItemContainerStyle>
+                        <TreeView.ItemTemplate>
+                            <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+                                <StackPanel Orientation="Horizontal" Margin="2">
+                                    <TextBlock Text="{Binding DisplayTitle}" Foreground="#1E293B" />
+                                </StackPanel>
+                            </HierarchicalDataTemplate>
+                        </TreeView.ItemTemplate>
+                    </TreeView>
+                </DockPanel>
+            </Border>
+
+            <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"
+                          Visibility="{Binding IsOutlinePaneVisible, Converter={StaticResource BoolToVis}}" />
+
+            <!-- Right Area: Top DataGrid + Bottom Detail Panel -->
+            <Grid Grid.Column="2">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" MinHeight="200" />
+                    <RowDefinition Height="{Binding IsDetailPaneVisible, Converter={StaticResource BoolToGridLen}, ConverterParameter=6}" />
+                    <RowDefinition Height="{Binding IsDetailPaneVisible, Converter={StaticResource BoolToGridLen}, ConverterParameter=240}"
+                                   MinHeight="{Binding IsDetailPaneVisible, Converter={StaticResource BoolToDbl}, ConverterParameter=160}" />
+                </Grid.RowDefinitions>
+
+                <!-- Top-Right Pane: Diagnostic List -->
+                <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4">
+                    <DockPanel>
+                        <Border DockPanel.Dock="Top" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="10,6">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <TextBlock Text="ルール絞り込み:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="#475569" />
+                                    <ComboBox Width="110" ItemsSource="{Binding RuleIdsInResult}" SelectedItem="{Binding SelectedRuleFilter}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                    <Button Content="全選択" Padding="8,2" Command="{Binding SelectAllDiagnosticsCommand}" />
+                                    <Button Content="全解除" Padding="8,2" Command="{Binding DeselectAllDiagnosticsCommand}" />
+                                    <Button Content="Wordで開く" Padding="8,2" Command="{Binding OpenInWordCommand}" IsEnabled="{Binding IsWordComAvailable}" />
+                                </StackPanel>
+                                <TextBlock Text="検出された問題一覧 (ダブルクリックでWordへジャンプ)" FontWeight="SemiBold" Foreground="#1E293B" VerticalAlignment="Center" />
+                            </DockPanel>
+                        </Border>
+
+                        <DataGrid ItemsSource="{Binding FilteredDiagnostics}"
+                                  SelectedItem="{Binding SelectedDiagnostic}"
+                                  AutoGenerateColumns="False"
+                                  CanUserAddRows="False"
+                                  CanUserDeleteRows="False"
+                                  SelectionMode="Single"
+                                  GridLinesVisibility="Horizontal"
+                                  HorizontalGridLinesBrush="#E2E8F0"
+                                  BorderThickness="0"
+                                  Background="#FFFFFF"
+                                  RowHeight="28"
+                                  MouseDoubleClick="DiagnosticsGrid_MouseDoubleClick">
+                            <DataGrid.Columns>
+                                <DataGridCheckBoxColumn Header="適用" Binding="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}" Width="48" />
+                                <DataGridTextColumn Header="箇所" Binding="{Binding LocationLabel}" IsReadOnly="True" Width="95" />
+                                <DataGridTextColumn Header="ルール" Binding="{Binding RuleId}" IsReadOnly="True" Width="75" />
+                                <DataGridTemplateColumn Header="重大度" IsReadOnly="True" Width="75">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{Binding Severity, Converter={StaticResource SeverityToBg}}"
+                                                    CornerRadius="8" Padding="6,2" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding SeverityLabel}"
+                                                           Foreground="{Binding Severity, Converter={StaticResource SeverityToBrush}}"
+                                                           FontWeight="SemiBold" FontSize="11" />
+                                            </Border>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="内容" Binding="{Binding Message}" IsReadOnly="True" Width="*" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </DockPanel>
+                </Border>
+
+                <GridSplitter Grid.Row="1" Height="6" HorizontalAlignment="Stretch" Background="Transparent"
+                              Visibility="{Binding IsDetailPaneVisible, Converter={StaticResource BoolToVis}}" />
+
+                <!-- Bottom-Right Pane: Detail & Before/After Panel -->
+                <Border Grid.Row="2" Background="#FFFFFF" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4"
+                        Visibility="{Binding IsDetailPaneVisible, Converter={StaticResource BoolToVis}}">
+                    <DockPanel>
+                        <Border DockPanel.Dock="Top" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="10,6">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="選択項目の詳細・Before / After 比較" FontWeight="SemiBold" Foreground="#1E293B" />
+                                <TextBlock Text="{Binding SelectedDiagnostic.RuleId, StringFormat='  [{0}]'}" FontWeight="Bold" Foreground="#0F766E" />
+                                <TextBlock Text="{Binding SelectedDiagnostic.RuleName, StringFormat=' {0}'}" Foreground="#475569" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border DockPanel.Dock="Top" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="10,6">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="テキスト: " FontWeight="SemiBold" Foreground="#475569" />
+                                <TextBlock Text="{Binding SelectedDiagnostic.ExcerptText}" Foreground="#0F172A" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Border>
+
+                        <DataGrid ItemsSource="{Binding SelectedDiagnostic.Comparisons}"
+                                  AutoGenerateColumns="False"
+                                  CanUserAddRows="False"
+                                  IsReadOnly="True"
+                                  GridLinesVisibility="Horizontal"
+                                  HorizontalGridLinesBrush="#E2E8F0"
+                                  BorderThickness="0"
+                                  Background="#FFFFFF"
+                                  RowHeight="26">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="項目" Binding="{Binding PropertyName}" Width="160" />
+                                <DataGridTextColumn Header="現在値 (実効値)" Binding="{Binding CurrentEffectiveValue}" Width="*" />
+                                <DataGridTextColumn Header="修正後 (ルール)" Binding="{Binding ExpectedOrFixedValue}" Width="*" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </DockPanel>
+                </Border>
+            </Grid>
+        </Grid>
+    </DockPanel>
+</Window>

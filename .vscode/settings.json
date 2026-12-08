@@ -1,0 +1,4 @@
+{
+  "dotnet.defaultSolution": "DocxLinter.slnx",
+  "omnisharp.defaultLaunchSolution": "DocxLinter.slnx"
+}
