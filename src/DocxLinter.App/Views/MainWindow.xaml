@@ -46,7 +46,6 @@
             <MenuItem Header="ファイル(_F)">
                 <MenuItem Header="ファイルを追加(_O)..." InputGestureText="Ctrl+O" Command="{Binding AddFilesCommand}" />
                 <MenuItem Header="フォルダーから追加(_D)..." InputGestureText="Ctrl+Shift+O" Command="{Binding AddFolderCommand}" />
-                <MenuItem Header="サンプル文書を生成(_G)..." Command="{Binding GenerateSampleCommand}" />
                 <Separator />
                 <MenuItem Header="整形・レポート出力を実行(_S)" InputGestureText="Ctrl+S" Command="{Binding ExecuteOutputCommand}" />
                 <MenuItem Header="直近の出力先フォルダーを開く(_L)" Command="{Binding OpenLastOutputFolderCommand}" />
@@ -190,7 +189,6 @@
                                             </StackPanel>
                                             <StackPanel Orientation="Horizontal">
                                                 <Button Content="フォルダー追加" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding AddFolderCommand}" />
-                                                <Button Content="サンプル生成" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding GenerateSampleCommand}" />
                                                 <Button Content="すべて閉じる" Style="{StaticResource RibbonSmallButtonStyle}" Command="{Binding CloseAllFilesCommand}" Foreground="#B91C1C" />
                                             </StackPanel>
                                         </StackPanel>

@@ -5,6 +5,9 @@ using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
 using DocumentFormat.OpenXml.Wordprocessing;
 using DocxLinter.Core.Models;
+using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
+using Vml = DocumentFormat.OpenXml.Vml;
+using VmlWord = DocumentFormat.OpenXml.Vml.Wordprocessing;
 
 namespace DocxLinter.Core.Engine;
 
@@ -61,9 +64,18 @@ public sealed class DocumentWriter
                     .ToList();
 
                 fieldsModified = ApplyFixes(doc, mainPart, selected, profile, track, options.AuthorName, appliedFixes);
-                if (fieldsModified)
+                SynchronizeFieldDisplayCaches(mainPart, profile);
+
+                if (profile.Options.UpdateFieldsOnOpen)
                 {
-                    SettingsHelper.EnableUpdateFieldsOnOpen(mainPart);
+                    if (fieldsModified)
+                    {
+                        SettingsHelper.EnableUpdateFieldsOnOpen(mainPart);
+                    }
+                }
+                else
+                {
+                    SettingsHelper.DisableUpdateFieldsOnOpen(mainPart);
                 }
             }
 
@@ -176,11 +188,13 @@ public sealed class DocumentWriter
         var revDate = DateTime.UtcNow;
         bool fieldsModified = false;
 
-        // Track bookmark IDs
+        // Track bookmark IDs and drawing/textbox IDs
         int nextBookmarkId = body.Descendants<BookmarkStart>()
             .Select(b => int.TryParse(b.Id?.Value, out var id) ? id : 0)
             .DefaultIfEmpty(0)
             .Max() + 1;
+        FigureGroupBuilder.FindMaxDrawingAndTextBoxIds(body, out uint nextDrawingId, out ushort nextTextBoxId);
+        bool anyGroupsCreated = false;
 
         // 1. Style-level fixes first
         foreach (var diag in selected.Where(d => d.PartLocation == "Style"))
@@ -201,7 +215,9 @@ public sealed class DocumentWriter
         var delayedRemovals = new List<(Paragraph Para, int SpacingAfterTwips, DiagnosticItem Diag)>();
         var delayedSplits = new List<(Paragraph Para, DiagnosticItem Diag)>();
         var delayedCaptionInserts = new List<(Paragraph FigPara, DiagnosticItem Diag)>();
+        var delayedFigureGroupings = new List<(Paragraph FigPara, Paragraph CapPara, bool ConvertManual, DiagnosticItem Diag)>();
         var delayedTableCaptionInserts = new List<(Table Tbl, DiagnosticItem Diag)>();
+        var wrapConvertedParas = new HashSet<Paragraph>();
 
         foreach (var diag in selected.Where(d => d.PartLocation is not "Style" and not "Metadata"))
         {
@@ -309,11 +325,30 @@ public sealed class DocumentWriter
 
                 case FixKind.ConvertManualCaptionToField:
                     EnsureCaptionStyleExists(mainPart, profile.Rules.Figures.CaptionStyleId);
-                    ConvertParagraphToFieldCaption(
-                        p, profile.Rules.Figures, fix.StringParam1 ?? "図 1", fix.StringParam2 ?? "_RefDocxLinter0001",
-                        fix.StringParam3 ?? "", ref nextBookmarkId, trackChanges, author, ref revIdCounter, revDate);
+                    if (profile.Rules.Figures.GroupFigureWithCaption &&
+                        profile.Rules.Figures.AutoFixGroupFigureWithCaption &&
+                        fix.BoolParam1 &&
+                        fix.IntParam1 is int figIdxForManual &&
+                        figIdxForManual >= 1 && figIdxForManual <= bodyParagraphs.Count)
+                    {
+                        delayedFigureGroupings.Add((bodyParagraphs[figIdxForManual - 1], p, true, diag));
+                    }
+                    else
+                    {
+                        ConvertParagraphToFieldCaption(
+                            p, profile.Rules.Figures, fix.StringParam1 ?? "図 1", fix.StringParam2 ?? "_RefDocxLinter0001",
+                            fix.StringParam3 ?? "", ref nextBookmarkId, trackChanges, author, ref revIdCounter, revDate);
+                        RecordFix(appliedFixes, diag);
+                    }
                     fieldsModified = true;
-                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.GroupFigureAndExistingCaption:
+                    if (fix.IntParam1 is int capIdxForGroup &&
+                        capIdxForGroup >= 1 && capIdxForGroup <= bodyParagraphs.Count)
+                    {
+                        delayedFigureGroupings.Add((p, bodyParagraphs[capIdxForGroup - 1], false, diag));
+                    }
                     break;
 
                 case FixKind.UpdateOrLinkCrossReference:
@@ -366,10 +401,48 @@ public sealed class DocumentWriter
                     ApplyRemoveHiddenText(p, trackChanges, author, ref revIdCounter, revDate);
                     RecordFix(appliedFixes, diag);
                     break;
+
+                case FixKind.UnifyWritingStyle:
+                    ApplyParagraphTextTransformOutsideFields(
+                        p,
+                        t => JapaneseProseAnalyzer.ConvertWritingStyle(t, fix.StringParam1 ?? "DesuMasu"),
+                        trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.ApplyProseTermReplacement:
+                case FixKind.FixGrammarAndRedundancy:
+                    ApplyParagraphTextTransformOutsideFields(
+                        p,
+                        t => JapaneseProseAnalyzer.ApplyEncodedReplacements(t, fix.StringParam1 ?? ""),
+                        trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.ExpandPlatformDependentChars:
+                    ApplyParagraphTextTransformOutsideFields(
+                        p,
+                        t => JapaneseProseAnalyzer.ExpandPlatformDependentChars(t, (fix.IntParam1 ?? 1) != 0, (fix.IntParam2 ?? 1) != 0),
+                        trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
+
+                case FixKind.ConvertFloatingFigureWrapToTopAndBottom:
+                    if (ApplyConvertFloatingWrapToTopAndBottom(p))
+                    {
+                        wrapConvertedParas.Add(p);
+                        RecordFix(appliedFixes, diag);
+                    }
+                    break;
+
+                case FixKind.FixInlineFigureExactLineSpacing:
+                    ApplyFixInlineExactLineSpacing(p, trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                    break;
             }
         }
 
-        // 3. Structural insertions (FIG-01 & TBL-01)
+        // 3. Structural insertions (FIG-01 & TBL-01) and Figure Grouping (FIG-01/02/07)
         foreach (var (figPara, diag) in delayedCaptionInserts)
         {
             var fix = diag.Fix!;
@@ -385,15 +458,106 @@ public sealed class DocumentWriter
                 ref revIdCounter,
                 revDate);
 
+            if (profile.Rules.Figures.GroupFigureWithCaption &&
+                profile.Rules.Figures.AutoFixGroupFigureWithCaption &&
+                FigureGroupBuilder.GroupFigureWithCaptionParagraph(
+                    figPara, capPara, profile.Rules.Figures, ref nextDrawingId, ref nextTextBoxId))
+            {
+                anyGroupsCreated = true;
+                RecordFix(appliedFixes, diag);
+                continue;
+            }
+
             if (profile.Rules.Figures.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase))
             {
                 figPara.InsertBeforeSelf(capPara);
+            }
+            else if (!wrapConvertedParas.Contains(figPara) &&
+                     fix.IntParam1 is int insertAfterIdx &&
+                     insertAfterIdx >= 1 && insertAfterIdx <= bodyParagraphs.Count)
+            {
+                var anchorParaForInsert = bodyParagraphs[insertAfterIdx - 1];
+                if (fix.BoolParam1)
+                {
+                    AppendFloatClearBreak(anchorParaForInsert, trackChanges, author, ref revIdCounter, revDate);
+                }
+                anchorParaForInsert.InsertAfterSelf(capPara);
             }
             else
             {
                 figPara.InsertAfterSelf(capPara);
             }
             RecordFix(appliedFixes, diag);
+        }
+
+        foreach (var (figPara, oldCapPara, convertManual, diag) in delayedFigureGroupings)
+        {
+            var fix = diag.Fix!;
+            EnsureCaptionStyleExists(mainPart, profile.Rules.Figures.CaptionStyleId);
+            Paragraph capForGroup;
+            if (convertManual)
+            {
+                capForGroup = BuildNewCaptionParagraph(
+                    profile.Rules.Figures,
+                    fix.StringParam1 ?? "図 1",
+                    fix.StringParam2 ?? "_RefDocxLinter0001",
+                    fix.StringParam3 ?? "[タイトルを入力]",
+                    ref nextBookmarkId,
+                    trackChanges,
+                    author,
+                    ref revIdCounter,
+                    revDate);
+            }
+            else
+            {
+                capForGroup = (Paragraph)oldCapPara.CloneNode(true);
+            }
+
+            if (FigureGroupBuilder.GroupFigureWithCaptionParagraph(
+                    figPara, capForGroup, profile.Rules.Figures, ref nextDrawingId, ref nextTextBoxId))
+            {
+                anyGroupsCreated = true;
+                if (trackChanges)
+                {
+                    var oldText = OpenXmlHelpers.GetParagraphPlainText(oldCapPara);
+                    foreach (var child in oldCapPara.ChildElements.Where(c => c is not ParagraphProperties).ToList())
+                        child.Remove();
+                    if (!string.IsNullOrEmpty(oldText))
+                    {
+                        oldCapPara.AppendChild(new DeletedRun(new Run(new DeletedText(oldText) { Space = SpaceProcessingModeValues.Preserve }))
+                        {
+                            Id = (revIdCounter++).ToString(CultureInfo.InvariantCulture),
+                            Author = author,
+                            Date = revDate
+                        });
+                    }
+                    var capPPr = EnsurePPr(oldCapPara);
+                    capPPr.ParagraphMarkRunProperties ??= new ParagraphMarkRunProperties();
+                    capPPr.ParagraphMarkRunProperties.Deleted = new Deleted
+                    {
+                        Id = (revIdCounter++).ToString(CultureInfo.InvariantCulture),
+                        Author = author,
+                        Date = revDate
+                    };
+                }
+                else
+                {
+                    oldCapPara.Remove();
+                }
+                RecordFix(appliedFixes, diag);
+            }
+            else if (convertManual)
+            {
+                ConvertParagraphToFieldCaption(
+                    oldCapPara, profile.Rules.Figures, fix.StringParam1 ?? "図 1", fix.StringParam2 ?? "_RefDocxLinter0001",
+                    fix.StringParam3 ?? "", ref nextBookmarkId, trackChanges, author, ref revIdCounter, revDate);
+                RecordFix(appliedFixes, diag);
+            }
+        }
+
+        if (anyGroupsCreated)
+        {
+            FigureGroupBuilder.EnsureWordDrawingGroupNamespaces(mainPart.Document);
         }
 
         foreach (var (tbl, diag) in delayedTableCaptionInserts)
@@ -1335,16 +1499,21 @@ public sealed class DocumentWriter
     {
         var just = OpenXmlHelpers.ParseJustification(alignment);
         bool captionAbove = cfg.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase);
+        var figProt = OpenXmlHelpers.AnalyzeProtection(figPara);
+        bool floatingOnly = figProt.HasFloatingDrawing && !figProt.HasInlineDrawing;
 
-        var figPPr = EnsurePPr(figPara);
-        var oldFigPPr = trackChanges ? SnapshotPPr(figPPr) : null;
-        figPPr.Justification = new Justification { Val = just };
-        if (requireKeepWithNext && !captionAbove)
+        if (!floatingOnly)
         {
-            figPPr.KeepNext = new KeepNext();
+            var figPPr = EnsurePPr(figPara);
+            var oldFigPPr = trackChanges ? SnapshotPPr(figPPr) : null;
+            figPPr.Justification = new Justification { Val = just };
+            if (requireKeepWithNext && !captionAbove)
+            {
+                figPPr.KeepNext = new KeepNext();
+            }
+            if (trackChanges && oldFigPPr is not null)
+                SetPPrChange(figPPr, oldFigPPr, author, ref revId, revDate);
         }
-        if (trackChanges && oldFigPPr is not null)
-            SetPPrChange(figPPr, oldFigPPr, author, ref revId, revDate);
 
         if (captionPara is not null)
         {
@@ -1365,7 +1534,9 @@ public sealed class DocumentWriter
         var segments = new List<List<OpenXmlElement>> { new() };
         foreach (var child in p.ChildElements.Where(c => c is not ParagraphProperties).ToList())
         {
-            if (child is Run r && r.Elements<Break>().Any(b => b.Type is null || b.Type.Value == BreakValues.TextWrapping))
+            if (child is Run r && r.Elements<Break>().Any(b =>
+                (b.Type is null || b.Type.Value == BreakValues.TextWrapping) &&
+                (b.Clear is null || b.Clear.Value == BreakTextRestartLocationValues.None)))
             {
                 var currentRun = new Run();
                 if (r.RunProperties is not null)
@@ -1374,7 +1545,9 @@ public sealed class DocumentWriter
                 foreach (var rc in r.ChildElements.ToList())
                 {
                     if (rc is RunProperties) continue;
-                    if (rc is Break b && (b.Type is null || b.Type.Value == BreakValues.TextWrapping))
+                    if (rc is Break b &&
+                        (b.Type is null || b.Type.Value == BreakValues.TextWrapping) &&
+                        (b.Clear is null || b.Clear.Value == BreakTextRestartLocationValues.None))
                     {
                         if (currentRun.ChildElements.Any(c => c is not RunProperties))
                         {
@@ -1445,6 +1618,8 @@ public sealed class DocumentWriter
         {
             if (diag.ParagraphIndex <= 0 || diag.ParagraphIndex > bodyParagraphs.Count) continue;
             var p = bodyParagraphs[diag.ParagraphIndex - 1];
+            if (p.Ancestors<TextBoxContent>().FirstOrDefault()?.Ancestors<Paragraph>().FirstOrDefault() is { } outerHostPara)
+                p = outerHostPara;
             string cid = (nextCommentId++).ToString(CultureInfo.InvariantCulture);
 
             var commentText = $"[{diag.RuleId}] {diag.RuleName}\n{diag.Message}";
@@ -1637,7 +1812,7 @@ public sealed class DocumentWriter
         }
     }
 
-    private static void ApplyTextTransformOutsideFields(
+    private static void ApplyParagraphTextTransformOutsideFields(
         Paragraph p,
         Func<string, string> transform,
         bool trackChanges,
@@ -1645,9 +1820,95 @@ public sealed class DocumentWriter
         ref int revId,
         DateTime revDate)
     {
+        if (ApplyTextTransformOutsideFields(p, transform, trackChanges, author, ref revId, revDate))
+            return;
+
+        if (CoalesceAdjacentPlainRunsOutsideFields(p))
+        {
+            ApplyTextTransformOutsideFields(p, transform, trackChanges, author, ref revId, revDate);
+        }
+    }
+
+    private static bool CoalesceAdjacentPlainRunsOutsideFields(Paragraph p)
+    {
+        int fieldDepth = 0;
+        Run? prevPlainRun = null;
+        string prevRPrXml = "";
+        bool mergedAny = false;
+
+        foreach (var child in p.ChildElements.ToList())
+        {
+            if (child is not Run run)
+            {
+                prevPlainRun = null;
+                continue;
+            }
+
+            var fc = run.GetFirstChild<FieldChar>();
+            if (fc?.FieldCharType?.Value == FieldCharValues.Begin) { fieldDepth++; prevPlainRun = null; continue; }
+            if (fc?.FieldCharType?.Value == FieldCharValues.End) { if (fieldDepth > 0) fieldDepth--; prevPlainRun = null; continue; }
+            if (fieldDepth > 0) { prevPlainRun = null; continue; }
+
+            bool isPlainTextRun = run.ChildElements.All(c => c is RunProperties or Text) && run.Elements<Text>().Any();
+            if (!isPlainTextRun)
+            {
+                prevPlainRun = null;
+                continue;
+            }
+
+            string rPrXml = run.RunProperties?.OuterXml ?? "";
+            if (prevPlainRun is not null && string.Equals(prevRPrXml, rPrXml, StringComparison.Ordinal))
+            {
+                string combined = string.Concat(prevPlainRun.Elements<Text>().Select(t => t.Text)) +
+                                  string.Concat(run.Elements<Text>().Select(t => t.Text));
+                var firstText = prevPlainRun.Elements<Text>().First();
+                foreach (var extra in prevPlainRun.Elements<Text>().Skip(1).ToList())
+                    extra.Remove();
+                firstText.Text = combined;
+                firstText.Space = SpaceProcessingModeValues.Preserve;
+                run.Remove();
+                mergedAny = true;
+            }
+            else
+            {
+                prevPlainRun = run;
+                prevRPrXml = rPrXml;
+            }
+        }
+
+        return mergedAny;
+    }
+
+    private static bool ApplyTextTransformOutsideFields(
+        Paragraph p,
+        Func<string, string> transform,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        bool anyChanged = false;
         int fieldDepth = 0;
         foreach (var child in p.ChildElements.ToList())
         {
+            if (trackChanges && child is InsertedRun insRun)
+            {
+                foreach (var ir in insRun.Elements<Run>())
+                {
+                    foreach (var t in ir.Elements<Text>())
+                    {
+                        var updated = transform(t.Text);
+                        if (!string.Equals(t.Text, updated, StringComparison.Ordinal))
+                        {
+                            t.Text = updated;
+                            t.Space = SpaceProcessingModeValues.Preserve;
+                            anyChanged = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
             if (child is not Run run) continue;
             var fc = run.GetFirstChild<FieldChar>();
             if (fc?.FieldCharType?.Value == FieldCharValues.Begin) { fieldDepth++; continue; }
@@ -1659,6 +1920,7 @@ public sealed class DocumentWriter
                 var updated = transform(t.Text);
                 if (string.Equals(t.Text, updated, StringComparison.Ordinal)) continue;
 
+                anyChanged = true;
                 if (trackChanges)
                 {
                     var rPrDel = run.RunProperties is not null ? (RunProperties)run.RunProperties.CloneNode(true) : null;
@@ -1690,6 +1952,7 @@ public sealed class DocumentWriter
                 }
             }
         }
+        return anyChanged;
     }
 
     private static void ApplyTrimTrailingSpaces(
@@ -1925,11 +2188,281 @@ public sealed class DocumentWriter
             }
         }
 
+        if (cfg.FixFixedRowHeightWithDrawings)
+        {
+            foreach (var row in rows)
+            {
+                double maxRowDrawingPt = 0;
+                foreach (var cellPara in row.Descendants<Paragraph>())
+                {
+                    var cellProt = OpenXmlHelpers.AnalyzeProtection(cellPara);
+                    if (cellProt.HasDrawing && !cellProt.IsFullPageBackgroundDrawing)
+                    {
+                        maxRowDrawingPt = Math.Max(maxRowDrawingPt, cellProt.MaxImageHeightPt);
+                        foreach (var anchor in cellPara.Descendants<DW.Anchor>())
+                        {
+                            anchor.LayoutInCell = true;
+                        }
+                        if (cellProt.HasBehindTextOrNoWrapDrawing)
+                        {
+                            ApplyConvertFloatingWrapToTopAndBottom(cellPara);
+                        }
+                    }
+                }
+
+                if (maxRowDrawingPt > 0 &&
+                    row.TableRowProperties?.GetFirstChild<TableRowHeight>() is { } trh &&
+                    trh.HeightType?.Value == HeightRuleValues.Exact &&
+                    trh.Val?.Value is uint hTwips &&
+                    OpenXmlHelpers.PointsToTwips(maxRowDrawingPt) + 80 > (int)hTwips)
+                {
+                    trh.HeightType = HeightRuleValues.AtLeast;
+                }
+            }
+        }
+
         if (captionPara is not null &&
             cfg.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase) &&
             cfg.RequireKeepCaptionWithTable)
         {
             EnsurePPr(captionPara).KeepNext = new KeepNext();
+        }
+    }
+
+    private static bool ApplyConvertFloatingWrapToTopAndBottom(Paragraph p)
+    {
+        bool changed = false;
+
+        foreach (var anchor in p.Descendants<DW.Anchor>())
+        {
+            var wrapNone = anchor.GetFirstChild<DW.WrapNone>();
+            if (wrapNone is not null)
+            {
+                wrapNone.InsertBeforeSelf(new DW.WrapTopBottom());
+                wrapNone.Remove();
+                changed = true;
+            }
+            else if (anchor.BehindDoc?.Value == true &&
+                     anchor.GetFirstChild<DW.WrapSquare>() is null &&
+                     anchor.GetFirstChild<DW.WrapTight>() is null &&
+                     anchor.GetFirstChild<DW.WrapThrough>() is null &&
+                     anchor.GetFirstChild<DW.WrapTopBottom>() is null)
+            {
+                var docPr = anchor.GetFirstChild<DW.DocProperties>();
+                if (docPr is not null)
+                    docPr.InsertBeforeSelf(new DW.WrapTopBottom());
+                else
+                    anchor.AppendChild(new DW.WrapTopBottom());
+                changed = true;
+            }
+
+            if (anchor.BehindDoc?.Value == true)
+            {
+                anchor.BehindDoc = false;
+                changed = true;
+            }
+            if (anchor.AllowOverlap?.Value != false)
+            {
+                anchor.AllowOverlap = false;
+                changed = true;
+            }
+        }
+
+        foreach (var shape in p.Descendants<Vml.Shape>())
+        {
+            var style = shape.Style?.Value ?? "";
+            if (!style.Contains("position:absolute", StringComparison.OrdinalIgnoreCase)) continue;
+
+            if (Regex.IsMatch(style, @"z-index\s*:\s*-[0-9]+", RegexOptions.IgnoreCase))
+            {
+                shape.Style = Regex.Replace(style, @"z-index\s*:\s*-[0-9]+", "z-index:1", RegexOptions.IgnoreCase);
+                changed = true;
+            }
+
+            var wrapEl = shape.ChildElements.FirstOrDefault(c => c.LocalName == "wrap");
+            if (wrapEl is null)
+            {
+                shape.AppendChild(new VmlWord.TextWrap { Type = VmlWord.WrapValues.TopAndBottom });
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    private static void ApplyFixInlineExactLineSpacing(
+        Paragraph p,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        var pPr = EnsurePPr(p);
+        var oldPPr = trackChanges ? SnapshotPPr(pPr) : null;
+        pPr.SpacingBetweenLines ??= new SpacingBetweenLines();
+        pPr.SpacingBetweenLines.Line = "240";
+        pPr.SpacingBetweenLines.LineRule = LineSpacingRuleValues.Auto;
+        if (trackChanges && oldPPr is not null)
+            SetPPrChange(pPr, oldPPr, author, ref revId, revDate);
+    }
+
+    private static void AppendFloatClearBreak(
+        Paragraph p,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        var clearRun = new Run(new Break { Type = BreakValues.TextWrapping, Clear = BreakTextRestartLocationValues.All });
+        if (trackChanges)
+        {
+            p.AppendChild(new InsertedRun(clearRun)
+            {
+                Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                Author = author,
+                Date = revDate
+            });
+        }
+        else
+        {
+            p.AppendChild(clearRun);
+        }
+    }
+
+    private static readonly Regex SeqResetSwitchRegex = new(@"\\s\s+([0-9]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex HeadingManualNumForSyncRegex = new(
+        @"^\s*(?:第\s*(?<ch>[0-9０-９]+)\s*章|(?<ch2>[0-9０-９]+)(?:\.[0-9０-９]+)*[\.\s　])",
+        RegexOptions.Compiled);
+
+    private static void SynchronizeFieldDisplayCaches(MainDocumentPart mainPart, LinterProfile profile)
+    {
+        var body = mainPart.Document?.Body;
+        if (body is null) return;
+
+        var numbering = new NumberingResolver(mainPart);
+        var styleResolver = new StyleHierarchyResolver(mainPart, numbering);
+        numbering.ResetCounters();
+
+        var bodyParagraphs = body.Descendants<Paragraph>().ToList();
+        var chapterNumsByLevel = new int[7];
+        var seqCounters = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        // Pass 1: Update STYLEREF and SEQ caches top-to-bottom
+        foreach (var p in bodyParagraphs)
+        {
+            if (p.ParagraphProperties?.ParagraphMarkRunProperties?.Deleted is not null)
+                continue;
+
+            var st = styleResolver.ResolveParagraph(p);
+            if (st.HeadingLevel is int hl and >= 1 and <= 6)
+            {
+                int? parsed = null;
+                if (st.NumId is int nid && nid > 0)
+                {
+                    var numStr = numbering.AdvanceCounterAndFormat(nid, st.Ilvl ?? 0);
+                    if (int.TryParse(numStr, out var ch)) parsed = ch;
+                }
+                if (!parsed.HasValue)
+                {
+                    var hText = OpenXmlHelpers.GetParagraphPlainText(p);
+                    var hm = HeadingManualNumForSyncRegex.Match(hText);
+                    if (hm.Success)
+                    {
+                        var raw = hm.Groups["ch"].Success ? hm.Groups["ch"].Value : hm.Groups["ch2"].Value;
+                        if (int.TryParse(OpenXmlHelpers.NormalizeDigits(raw), out var ch))
+                            parsed = ch;
+                    }
+                }
+                chapterNumsByLevel[hl] = parsed ?? (chapterNumsByLevel[hl] + 1);
+                for (int lower = hl + 1; lower <= 6; lower++)
+                    chapterNumsByLevel[lower] = 0;
+
+                if (profile.Rules.Figures.IncludeChapterNumber && hl == profile.Rules.Figures.ChapterHeadingLevel)
+                    seqCounters.Remove("図");
+                if (profile.Rules.Tables.IncludeChapterNumber && hl == profile.Rules.Tables.ChapterHeadingLevel)
+                    seqCounters.Remove("表");
+            }
+
+            var fields = FieldBuilder.ParseFields(p);
+            foreach (var f in fields)
+            {
+                if (f.Elements.Any(e => e.Ancestors<DeletedRun>().Any()))
+                    continue;
+
+                if (f.FieldType == ParsedFieldType.StyleRef &&
+                    int.TryParse(f.TargetIdentifier, out int refLvl) &&
+                    refLvl is >= 1 and <= 6)
+                {
+                    int chapVal = chapterNumsByLevel[refLvl] > 0 ? chapterNumsByLevel[refLvl] : 1;
+                    var strVal = chapVal.ToString(CultureInfo.InvariantCulture);
+                    if (!string.Equals(f.CachedResult, strVal, StringComparison.Ordinal))
+                        FieldBuilder.UpdateComplexFieldCachedText(f, strVal);
+                }
+                else if (f.FieldType == ParsedFieldType.Seq && !string.IsNullOrWhiteSpace(f.TargetIdentifier))
+                {
+                    var seqId = f.TargetIdentifier;
+                    int nextVal = seqCounters.GetValueOrDefault(seqId, 0) + 1;
+                    seqCounters[seqId] = nextVal;
+                    var strVal = nextVal.ToString(CultureInfo.InvariantCulture);
+                    if (!string.Equals(f.CachedResult, strVal, StringComparison.Ordinal))
+                        FieldBuilder.UpdateComplexFieldCachedText(f, strVal);
+                }
+            }
+        }
+
+        // Pass 2: Collect visible text inside _Ref* bookmarks and sync REF fields
+        var bookmarkTexts = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var p in bodyParagraphs)
+        {
+            if (!p.Descendants<BookmarkStart>().Any()) continue;
+
+            var activeBookmarks = new Dictionary<string, System.Text.StringBuilder>(StringComparer.Ordinal);
+            foreach (var el in p.Descendants())
+            {
+                if (el is BookmarkStart bs &&
+                    bs.Name?.Value is { } bName &&
+                    bName.StartsWith("_Ref", StringComparison.Ordinal) &&
+                    bs.Id?.Value is { } bId)
+                {
+                    activeBookmarks[bId] = new System.Text.StringBuilder();
+                }
+                else if (el is BookmarkEnd be &&
+                         be.Id?.Value is { } endId &&
+                         activeBookmarks.Remove(endId, out var sb))
+                {
+                    var matchStart = p.Descendants<BookmarkStart>().FirstOrDefault(b => b.Id?.Value == endId);
+                    if (matchStart?.Name?.Value is { } finalName)
+                    {
+                        var val = sb.ToString().Trim();
+                        if (!string.IsNullOrEmpty(val))
+                            bookmarkTexts[finalName] = val;
+                    }
+                }
+                else if (el is Text t &&
+                         activeBookmarks.Count > 0 &&
+                         t.Ancestors<Paragraph>().FirstOrDefault() == p &&
+                         !t.Ancestors<DeletedRun>().Any())
+                {
+                    foreach (var sbItem in activeBookmarks.Values)
+                        sbItem.Append(t.Text);
+                }
+            }
+        }
+
+        if (bookmarkTexts.Count == 0) return;
+
+        foreach (var p in bodyParagraphs)
+        {
+            foreach (var f in FieldBuilder.ParseFields(p))
+            {
+                if (f.FieldType == ParsedFieldType.Ref &&
+                    f.TargetIdentifier is { } bm &&
+                    bookmarkTexts.TryGetValue(bm, out var targetText) &&
+                    !string.Equals(f.CachedResult.Trim(), targetText, StringComparison.Ordinal))
+                {
+                    FieldBuilder.UpdateComplexFieldCachedText(f, targetText);
+                }
+            }
         }
     }
 

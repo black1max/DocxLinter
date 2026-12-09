@@ -16,6 +16,8 @@ public sealed class StyleHierarchyResolver
     private readonly string? _defaultFontName;
     private readonly int? _defaultSpacingBeforeTwips;
     private readonly int? _defaultSpacingAfterTwips;
+    private readonly int? _defaultLineSpacingTwips;
+    private readonly string _defaultLineRule = "auto";
     private readonly int _defaultLeftTwips;
     private readonly int? _defaultLeftChars;
     private readonly int _defaultRightTwips;
@@ -47,6 +49,8 @@ public sealed class StyleHierarchyResolver
             {
                 if (int.TryParse(sp.Before?.Value, out var sb)) _defaultSpacingBeforeTwips = sb;
                 if (int.TryParse(sp.After?.Value, out var sa)) _defaultSpacingAfterTwips = sa;
+                if (int.TryParse(sp.Line?.Value, out var sl)) _defaultLineSpacingTwips = sl;
+                if (sp.LineRule?.Value is { } lr) _defaultLineRule = ParseLineRule(lr);
             }
             if (pDef.Indentation is { } ind)
             {
@@ -115,6 +119,8 @@ public sealed class StyleHierarchyResolver
         string? colorHex = null;
         int? spacingBefore = _defaultSpacingBeforeTwips;
         int? spacingAfter = _defaultSpacingAfterTwips;
+        int? lineSpacingTwips = _defaultLineSpacingTwips;
+        string lineRule = _defaultLineRule;
         int leftTwips = _defaultLeftTwips;
         int? leftChars = _defaultLeftChars;
         int rightTwips = _defaultRightTwips;
@@ -153,6 +159,15 @@ public sealed class StyleHierarchyResolver
                 {
                     if (int.TryParse(sp.Before?.Value, out var sb)) spacingBefore = sb;
                     if (int.TryParse(sp.After?.Value, out var sa)) spacingAfter = sa;
+                    if (int.TryParse(sp.Line?.Value, out var sl))
+                    {
+                        lineSpacingTwips = sl;
+                        lineRule = sp.LineRule?.Value is { } lr ? ParseLineRule(lr) : "auto";
+                    }
+                    else if (sp.LineRule?.Value is { } lrOnly)
+                    {
+                        lineRule = ParseLineRule(lrOnly);
+                    }
                 }
                 if (spp.Indentation is { } ind)
                 {
@@ -206,6 +221,10 @@ public sealed class StyleHierarchyResolver
             SpacingAfterTwips = spacingAfter,
             StyleSpacingBeforeTwips = spacingBefore,
             StyleSpacingAfterTwips = spacingAfter,
+            LineSpacingTwips = lineSpacingTwips,
+            LineRule = lineRule,
+            StyleLineSpacingTwips = lineSpacingTwips,
+            StyleLineRule = lineRule,
             Justification = justification,
             KeepNext = keepNext,
             StyleKeepNext = keepNext,
@@ -290,6 +309,17 @@ public sealed class StyleHierarchyResolver
                 if (int.TryParse(sp.After?.Value, out var sa))
                 {
                     eff.SpacingAfterTwips = sa;
+                    eff.HasDirectSpacingOverride = true;
+                }
+                if (int.TryParse(sp.Line?.Value, out var sl))
+                {
+                    eff.LineSpacingTwips = sl;
+                    eff.LineRule = sp.LineRule?.Value is { } lr ? ParseLineRule(lr) : "auto";
+                    eff.HasDirectSpacingOverride = true;
+                }
+                else if (sp.LineRule?.Value is { } lrOnly)
+                {
+                    eff.LineRule = ParseLineRule(lrOnly);
                     eff.HasDirectSpacingOverride = true;
                 }
             }
@@ -518,5 +548,12 @@ public sealed class StyleHierarchyResolver
             hangingTwips = 0;
             hangingChars = null;
         }
+    }
+
+    private static string ParseLineRule(LineSpacingRuleValues lr)
+    {
+        if (lr == LineSpacingRuleValues.Exact) return "exact";
+        if (lr == LineSpacingRuleValues.AtLeast) return "atLeast";
+        return "auto";
     }
 }

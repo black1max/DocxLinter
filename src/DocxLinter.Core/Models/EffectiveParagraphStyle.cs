@@ -27,6 +27,10 @@ public sealed class EffectiveParagraphStyle
     public int? SpacingAfterTwips { get; set; }
     public int? StyleSpacingBeforeTwips { get; set; }
     public int? StyleSpacingAfterTwips { get; set; }
+    public int? LineSpacingTwips { get; set; }
+    public string LineRule { get; set; } = "auto";
+    public int? StyleLineSpacingTwips { get; set; }
+    public string StyleLineRule { get; set; } = "auto";
 
     public string Justification { get; set; } = "Left";
     public bool KeepNext { get; set; }

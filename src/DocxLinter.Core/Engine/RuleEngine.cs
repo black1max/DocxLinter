@@ -66,9 +66,13 @@ public sealed class RuleEngine
         // 1. Style-level rules (STY-03, STY-04, PAR-03 on Heading styles)
         EvaluateStyleLevelRules(mainPart, styleResolver, usedStyleIds, profile, filePath, result.Diagnostics);
 
-        // 2. Figure & Cross-Ref resolution (FIG-01..FIG-05)
+        // 1b. Floating / Behind-Text figure layout zone analysis
+        var floatingZones = OpenXmlHelpers.AnalyzeFloatingZones(
+            bodyParagraphs, bodyStyles, bodyProtections, profile.Rules.Figures);
+
+        // 2. Figure & Cross-Ref resolution (FIG-01..FIG-06)
         var figResolution = new CaptionAndCrossRefResolver().Resolve(
-            bodyParagraphs, bodyStyles, bodyProtections, profile.Rules.Figures, numbering);
+            bodyParagraphs, bodyStyles, bodyProtections, profile.Rules.Figures, numbering, floatingZones);
         result.TotalFigures = figResolution.Figures.Count;
         result.FigureMappings.AddRange(figResolution.Figures.Select(f => f.Entry));
         EmitFigureDiagnostics(figResolution, profile, filePath, result.Diagnostics);
@@ -80,9 +84,9 @@ public sealed class RuleEngine
         result.TableMappings.AddRange(tblResolution.Tables.Select(t => t.Entry));
         EmitTableDiagnostics(tblResolution, profile, filePath, result.Diagnostics);
 
-        // 3. Paragraph-by-paragraph rules (IND-*, STY-01/02, STR-*, PAR-01/02/03, TXT-01..03)
+        // 3. Paragraph-by-paragraph rules (IND-*, STY-01/02, STR-*, PAR-01/02/03, TXT-01..03, PRS-01..06)
         EvaluateParagraphRules(
-            bodyParagraphs, bodyStyles, bodyProtections,
+            bodyParagraphs, bodyStyles, bodyProtections, floatingZones,
             styleResolver, numbering, profile, filePath, result.Diagnostics);
 
         // 3b. Security / Metadata / Hidden info inspection (SEC-01..SEC-04)
@@ -312,6 +316,7 @@ public sealed class RuleEngine
         IReadOnlyList<Paragraph> paragraphs,
         IReadOnlyList<EffectiveParagraphStyle> styles,
         IReadOnlyList<ParagraphProtectionInfo> protections,
+        FloatingLayoutZones floatingZones,
         StyleHierarchyResolver styleResolver,
         NumberingResolver numbering,
         LinterProfile profile,
@@ -326,6 +331,25 @@ public sealed class RuleEngine
         int? prevHeadingLevel = null;
         int? activeHeadingLevel = null;
         int consecutiveEmpty = 0;
+
+        bool needOutsideTexts = profile.Rules.TextNormalization.Enabled || profile.Rules.Prose.Enabled;
+        string?[]? outsideTexts = needOutsideTexts ? new string?[paragraphs.Count] : null;
+        if (outsideTexts is not null)
+        {
+            for (int i = 0; i < paragraphs.Count; i++)
+            {
+                var prot = protections[i];
+                if (prot.IsInsideTable && profile.Options.IgnoreTables) continue;
+                if (prot.IsInsideTextBox && profile.Options.IgnoreTextBoxes) continue;
+                if (prot.IsProtectedFromAutoFix || prot.HasDrawing) continue;
+                if (OpenXmlHelpers.IsEmptyParagraph(paragraphs[i])) continue;
+                outsideTexts[i] = GetPlainTextOutsideFieldsForTextRules(paragraphs[i]);
+            }
+        }
+
+        ProseDocumentContext? proseCtx = profile.Rules.Prose.Enabled
+            ? JapaneseProseAnalyzer.AnalyzeDocumentContext(paragraphs, styles, protections, outsideTexts!, profile)
+            : null;
 
         for (int i = 0; i < paragraphs.Count; i++)
         {
@@ -342,10 +366,16 @@ public sealed class RuleEngine
             string plainText = isEmpty ? "" : OpenXmlHelpers.GetParagraphPlainText(p);
             string excerpt = isEmpty ? "(空段落)" : OpenXmlHelpers.GetTruncatedExcerpt(p);
             string partLoc = prot.IsInsideTable ? "Table" : "Body";
+            bool inNoWrapZone = i < floatingZones.IsInFloatingNoWrapZone.Length && floatingZones.IsInFloatingNoWrapZone[i];
 
-            // PAR-01: Empty paragraphs
+            // PAR-01: Empty paragraphs (preserve spacer empty paragraphs inside behind-text / no-wrap figure zones)
             if (isEmpty)
             {
+                if (inNoWrapZone)
+                {
+                    consecutiveEmpty = 0;
+                    continue;
+                }
                 consecutiveEmpty++;
                 if (profile.Rules.EmptyParagraphs.Enabled &&
                     consecutiveEmpty > profile.Rules.EmptyParagraphs.MaxConsecutiveAllowed)
@@ -385,7 +415,7 @@ public sealed class RuleEngine
             bool skipBodyIndent = prot.HasDrawing && profile.Options.ProtectParagraphsWithDrawingsFromBodyIndent;
 
             // IND-01: Pseudo-indent (leading full-width spaces, repeated spaces, or tabs)
-            if (!skipBodyIndent && profile.Rules.PseudoIndent.Enabled && !st.HeadingLevel.HasValue)
+            if (!skipBodyIndent && !inNoWrapZone && !prot.HasFloatingDrawing && profile.Rules.PseudoIndent.Enabled && !st.HeadingLevel.HasValue)
             {
                 var (hasPseudo, desc, leadingCount) = DetectPseudoIndent(p, profile.Rules.PseudoIndent);
                 if (hasPseudo)
@@ -422,7 +452,7 @@ public sealed class RuleEngine
             }
 
             // IND-02: Indentation unit unification / snap
-            if (!skipBodyIndent && profile.Rules.IndentNormalization.UnifyUnitsEnabled &&
+            if (!skipBodyIndent && !inNoWrapZone && profile.Rules.IndentNormalization.UnifyUnitsEnabled &&
                 p.ParagraphProperties?.Indentation is { } directInd)
             {
                 var step = Math.Max(25, profile.Rules.IndentNormalization.SnapStepChars);
@@ -515,7 +545,7 @@ public sealed class RuleEngine
             }
 
             // IND-04: Unwanted positive right indent
-            if (!skipBodyIndent && profile.Rules.IndentNormalization.RemoveRightIndentEnabled &&
+            if (!skipBodyIndent && !inNoWrapZone && profile.Rules.IndentNormalization.RemoveRightIndentEnabled &&
                 st.RightTwips > profile.Rules.IndentNormalization.MaxUnexpectedRightTwips &&
                 st.StyleRightTwips == 0)
             {
@@ -551,13 +581,17 @@ public sealed class RuleEngine
                                                   activeHeadingLevel.HasValue &&
                                                   st.CanonicalStyleKey.Equals("Normal", StringComparison.OrdinalIgnoreCase);
 
-                bool indentDeviates = !governedByHierarchicalBody &&
+                bool indentDeviates = !governedByHierarchicalBody && !inNoWrapZone &&
                                       !ruleEntry.AllowDirectIndentOverride && st.HasDirectIndentOverride &&
                                       (Math.Abs(st.LeftTwips - st.StyleLeftTwips) > ruleEntry.ToleranceTwips ||
                                        Math.Abs(st.FirstLineTwips - st.StyleFirstLineTwips) > ruleEntry.ToleranceTwips ||
                                        Math.Abs(st.RightTwips - st.StyleRightTwips) > ruleEntry.ToleranceTwips);
 
-                bool spacingDeviates = !ruleEntry.AllowDirectSpacingOverride && st.HasDirectSpacingOverride;
+                bool protectInlineLineRule = prot.HasInlineDrawing &&
+                                             string.Equals(st.StyleLineRule, "exact", StringComparison.OrdinalIgnoreCase) &&
+                                             !string.Equals(st.LineRule, "exact", StringComparison.OrdinalIgnoreCase);
+
+                bool spacingDeviates = !inNoWrapZone && !protectInlineLineRule && !ruleEntry.AllowDirectSpacingOverride && st.HasDirectSpacingOverride;
                 bool fontDeviates = !ruleEntry.AllowDirectFontOverride && st.HasDirectFontOverride;
 
                 if (indentDeviates || spacingDeviates || fontDeviates)
@@ -818,10 +852,12 @@ public sealed class RuleEngine
                 }
             }
 
-            // PAR-02: Soft line break (<w:br/>) misuse
-            if (profile.Rules.ParagraphCleanup.DetectSoftLineBreakMisuse && !prot.HasDrawing)
+            // PAR-02: Soft line break (<w:br/>) misuse (exclude float-clearing breaks w:clear)
+            if (profile.Rules.ParagraphCleanup.DetectSoftLineBreakMisuse && !prot.HasDrawing && !inNoWrapZone)
             {
-                int softBrCount = p.Descendants<Break>().Count(b => b.Type is null || b.Type.Value == BreakValues.TextWrapping);
+                int softBrCount = p.Descendants<Break>().Count(b =>
+                    (b.Type is null || b.Type.Value == BreakValues.TextWrapping) &&
+                    (b.Clear is null || b.Clear.Value == BreakTextRestartLocationValues.None));
                 if (softBrCount >= profile.Rules.ParagraphCleanup.MinSoftBreaksToFlag)
                 {
                     diagnostics.Add(new DiagnosticItem
@@ -850,8 +886,42 @@ public sealed class RuleEngine
                 }
             }
 
+            // FIG-06 (small inline image <50pt in exact line-spacing paragraph)
+            if (profile.Rules.Figures.Enabled &&
+                profile.Rules.Figures.FixInlineExactLineSpacing &&
+                prot.HasInlineDrawing &&
+                !prot.IsQualifyingFigure(profile.Rules.Figures.MinImageWidthPt, profile.Rules.Figures.MinImageHeightPt) &&
+                string.Equals(st.LineRule, "exact", StringComparison.OrdinalIgnoreCase) &&
+                OpenXmlHelpers.PointsToTwips(prot.MaxImageHeightPt) > (st.LineSpacingTwips ?? 240))
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = pNum,
+                    PartLocation = partLoc,
+                    RuleId = "FIG-06",
+                    RuleName = "行内図の「行間：固定値」による重なり・欠け防止",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"行内画像を含む段落の行間が「固定値({st.LineSpacingTwips ?? 240} twips)」のため、画像が上の文章と重なるか上部が欠けます",
+                    ExcerptText = excerpt,
+                    CanAutoFix = true,
+                    IsSelected = true,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "行間設定 (w:spacing)",
+                            CurrentEffectiveValue = $"固定値 ({st.LineSpacingTwips ?? 240} twips)",
+                            ExpectedOrFixedValue = "1行 / 自動 (lineRule=auto)"
+                        }
+                    ],
+                    Fix = new FixDescriptor { Kind = FixKind.FixInlineFigureExactLineSpacing }
+                });
+            }
+
             // IND-05: Chapter / Section / Subsection hierarchical body indentation & style
             if (profile.Rules.HierarchicalBody.Enabled &&
+                !inNoWrapZone &&
                 activeHeadingLevel.HasValue &&
                 !st.HeadingLevel.HasValue &&
                 !prot.HasDrawing &&
@@ -913,10 +983,13 @@ public sealed class RuleEngine
             }
 
             // TXT-01..TXT-03: Japanese text & typography normalization (outside fields, non-drawing)
-            if (profile.Rules.TextNormalization.Enabled && !prot.HasDrawing)
+            if ((profile.Rules.TextNormalization.Enabled || profile.Rules.Prose.Enabled) && !prot.HasDrawing)
             {
-                var txtCfg = profile.Rules.TextNormalization;
-                var plainOutside = GetPlainTextOutsideFieldsForTextRules(p);
+                var plainOutside = outsideTexts?[i] ?? GetPlainTextOutsideFieldsForTextRules(p);
+
+                if (profile.Rules.TextNormalization.Enabled)
+                {
+                    var txtCfg = profile.Rules.TextNormalization;
 
                 if (txtCfg.UnifyPunctuation && !string.IsNullOrEmpty(plainOutside))
                 {
@@ -1019,6 +1092,15 @@ public sealed class RuleEngine
                         Fix = new FixDescriptor { Kind = FixKind.TrimTrailingSpaces }
                     });
                 }
+                }
+
+                // PRS-01..PRS-06: Japanese prose proofreading
+                if (profile.Rules.Prose.Enabled && proseCtx is not null)
+                {
+                    JapaneseProseAnalyzer.EvaluateParagraph(
+                        plainOutside, st, pNum, partLoc, excerpt, filePath,
+                        profile.Rules.Prose, proseCtx, diagnostics);
+                }
             }
         }
     }
@@ -1101,19 +1183,23 @@ public sealed class RuleEngine
                         {
                             PropertyName = "図番キャプション",
                             CurrentEffectiveValue = "なし",
-                            ExpectedOrFixedValue = $"{e.NewLabel} {e.CaptionTitle} (SEQフィールド + {e.BookmarkName})"
+                            ExpectedOrFixedValue = (cfg.GroupFigureWithCaption && fig.CanBeGrouped)
+                                ? $"{e.NewLabel} {e.CaptionTitle} (SEQフィールド + {e.BookmarkName} + グループ化)"
+                                : $"{e.NewLabel} {e.CaptionTitle} (SEQフィールド + {e.BookmarkName})"
                         }
                     ],
                     Fix = new FixDescriptor
                     {
                         Kind = FixKind.InsertMissingFigureCaption,
+                        IntParam1 = fig.InsertCaptionAfterParagraphIndex,
                         StringParam1 = e.NewLabel,
                         StringParam2 = e.BookmarkName,
-                        StringParam3 = e.CaptionTitle
+                        StringParam3 = e.CaptionTitle,
+                        BoolParam1 = fig.NeedsSideWrapClearBreakBeforeCaption
                     }
                 });
             }
-            else if (e.IsManualCaption)
+            else if (e.IsManualCaption || fig.NeedsExistingSeqCacheSync)
             {
                 diagnostics.Add(new DiagnosticItem
                 {
@@ -1123,7 +1209,9 @@ public sealed class RuleEngine
                     RuleId = "FIG-02",
                     RuleName = "手打ち図番のフィールド化・連番正規化",
                     Severity = DiagnosticSeverity.Warning,
-                    Message = $"手打ち図番 '{e.OldLabel}' を正式なSEQフィールド '{e.NewLabel}' へ正規化します",
+                    Message = e.IsManualCaption
+                        ? $"手打ち図番 '{e.OldLabel}' を正式なSEQフィールド '{e.NewLabel}' へ正規化します"
+                        : $"既存図番フィールド '{e.OldLabel}' の表示番号・ブックマークを '{e.NewLabel}' へ同期します",
                     ExcerptText = $"{e.OldLabel} {e.CaptionTitle}",
                     CanAutoFix = true,
                     IsSelected = cfg.ConvertManualCaptionToField,
@@ -1132,16 +1220,109 @@ public sealed class RuleEngine
                         new PropertyComparison
                         {
                             PropertyName = "図番形式",
-                            CurrentEffectiveValue = $"手打ち ({e.OldLabel})",
+                            CurrentEffectiveValue = e.IsManualCaption ? $"手打ち ({e.OldLabel})" : $"旧キャッシュ ({e.OldLabel})",
                             ExpectedOrFixedValue = $"SEQフィールド ({e.NewLabel}) + {e.BookmarkName}"
                         }
                     ],
                     Fix = new FixDescriptor
                     {
                         Kind = FixKind.ConvertManualCaptionToField,
+                        IntParam1 = e.FigureParagraphIndex,
                         StringParam1 = e.NewLabel,
                         StringParam2 = e.BookmarkName,
-                        StringParam3 = e.CaptionTitle
+                        StringParam3 = e.CaptionTitle,
+                        BoolParam1 = !fig.IsAlreadyGrouped && fig.CanBeGrouped
+                    }
+                });
+            }
+
+            if (fig.NeedsGroupingWithExistingCaption)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = e.FigureParagraphIndex,
+                    PartLocation = "Body",
+                    RuleId = "FIG-07",
+                    RuleName = "図と図番のグループ化",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"図({e.NewLabel})と図番キャプションが別段落に分かれており、グループ化されていません",
+                    ExcerptText = $"[図] {e.NewLabel} {e.CaptionTitle}",
+                    CanAutoFix = true,
+                    IsSelected = cfg.AutoFixGroupFigureWithCaption,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "図と図番の構成",
+                            CurrentEffectiveValue = "別段落（分離状態）",
+                            ExpectedOrFixedValue = "Word グループ化 (wpg:wgp) により一体化"
+                        }
+                    ],
+                    Fix = new FixDescriptor
+                    {
+                        Kind = FixKind.GroupFigureAndExistingCaption,
+                        IntParam1 = e.CaptionParagraphIndex ?? 0
+                    }
+                });
+            }
+
+            if (cfg.PreventBehindTextOverlap && fig.NeedsWrapTopAndBottomFix)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = e.FigureParagraphIndex,
+                    PartLocation = "Body",
+                    RuleId = "FIG-06",
+                    RuleName = "背面・浮動図と文章の重なり防止",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"レイアウトが「背面」または折り返しなしの図({e.NewLabel})に十分な余白がなく、本文・図番と重なる恐れがあります",
+                    ExcerptText = $"[背面/浮動図] {e.NewLabel}",
+                    CanAutoFix = true,
+                    IsSelected = cfg.AutoFixBehindTextOverlap,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "図の折り返し配置",
+                            CurrentEffectiveValue = "背面 / 文字列の折り返しなし (wrapNone)",
+                            ExpectedOrFixedValue = "上下 (wrapTopAndBottom / 前面)"
+                        }
+                    ],
+                    Fix = new FixDescriptor
+                    {
+                        Kind = FixKind.ConvertFloatingFigureWrapToTopAndBottom
+                    }
+                });
+            }
+
+            if (fig.NeedsInlineExactLineSpacingFix)
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = e.FigureParagraphIndex,
+                    PartLocation = "Body",
+                    RuleId = "FIG-06",
+                    RuleName = "行内図の「行間：固定値」による重なり・欠け防止",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = $"行内図({e.NewLabel})を含む段落の行間が「固定値({fig.FigureStyle.LineSpacingTwips ?? 240} twips)」のため、図が上の文章と重なるか上部が欠けます",
+                    ExcerptText = $"[行内図] {e.NewLabel}",
+                    CanAutoFix = true,
+                    IsSelected = true,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "行間設定 (w:spacing)",
+                            CurrentEffectiveValue = $"固定値 ({fig.FigureStyle.LineSpacingTwips ?? 240} twips)",
+                            ExpectedOrFixedValue = "1行 / 自動 (lineRule=auto)"
+                        }
+                    ],
+                    Fix = new FixDescriptor
+                    {
+                        Kind = FixKind.FixInlineFigureExactLineSpacing
                     }
                 });
             }
@@ -1403,7 +1584,7 @@ public sealed class RuleEngine
                     }
                 });
             }
-            else if (e.IsManualCaption)
+            else if (e.IsManualCaption || tbl.NeedsExistingSeqCacheSync)
             {
                 diagnostics.Add(new DiagnosticItem
                 {
@@ -1414,7 +1595,9 @@ public sealed class RuleEngine
                     RuleId = "TBL-02",
                     RuleName = "手打ち表番号のフィールド化・連番正規化",
                     Severity = DiagnosticSeverity.Warning,
-                    Message = $"手打ち表番号 '{e.OldLabel}' を正式なSEQフィールド '{e.NewLabel}' へ正規化します",
+                    Message = e.IsManualCaption
+                        ? $"手打ち表番号 '{e.OldLabel}' を正式なSEQフィールド '{e.NewLabel}' へ正規化します"
+                        : $"既存表番号フィールド '{e.OldLabel}' の表示番号・ブックマークを '{e.NewLabel}' へ同期します",
                     ExcerptText = $"{e.OldLabel} {e.CaptionTitle}",
                     CanAutoFix = true,
                     IsSelected = cfg.ConvertManualCaptionToField,
@@ -1437,18 +1620,23 @@ public sealed class RuleEngine
                 });
             }
 
-            if (tbl.NeedsHeaderRowRepeat || tbl.NeedsCantSplit || tbl.NeedsAlignmentFix || tbl.NeedsCaptionKeepNext)
+            if (tbl.NeedsHeaderRowRepeat || tbl.NeedsCantSplit || tbl.NeedsAlignmentFix || tbl.NeedsCaptionKeepNext ||
+                tbl.NeedsRowHeightUnclipForDrawing || tbl.NeedsCellFloatingWrapFix)
             {
                 var issues = new List<string>();
                 if (tbl.NeedsHeaderRowRepeat) issues.Add("タイトル行の繰り返し(tblHeader)");
                 if (tbl.NeedsCantSplit) issues.Add("行の分割防止(cantSplit)");
                 if (tbl.NeedsAlignmentFix) issues.Add($"配置({cfg.Alignment})");
                 if (tbl.NeedsCaptionKeepNext) issues.Add("キャプション分離防止(keepNext)");
+                if (tbl.NeedsRowHeightUnclipForDrawing) issues.Add("図を含む行の高さ固定解除(atLeast)");
+                if (tbl.NeedsCellFloatingWrapFix) issues.Add("セル内浮動図の重なり防止");
 
                 bool autoFixLayout = (tbl.NeedsHeaderRowRepeat && cfg.AutoFixRepeatHeaderRow) ||
                                      (tbl.NeedsCantSplit && cfg.AutoFixPreventRowSplit) ||
                                      (tbl.NeedsAlignmentFix && cfg.AutoFixTableAlignment) ||
-                                     tbl.NeedsCaptionKeepNext;
+                                     tbl.NeedsCaptionKeepNext ||
+                                     tbl.NeedsRowHeightUnclipForDrawing ||
+                                     tbl.NeedsCellFloatingWrapFix;
 
                 diagnostics.Add(new DiagnosticItem
                 {

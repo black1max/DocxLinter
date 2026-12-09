@@ -39,6 +39,30 @@
     },
     "figures": {
       "enabled": false
+    },
+    "prose": {
+      "enabled": true,
+      "checkWritingStyleMix": true,
+      "autoFixWritingStyleMix": false,
+      "preferredWritingStyle": "DaDearu",
+      "unifyOrthographyAndTerms": true,
+      "autoFixOrthographyAndTerms": true,
+      "openAuxiliaryKanjiToHiragana": false,
+      "unifyKatakanaProlongedSound": true,
+      "katakanaBarStyle": "WithBar",
+      "detectIntraDocumentVariants": true,
+      "checkBracketPairing": true,
+      "checkGrammarAndRedundancy": true,
+      "autoFixGrammarAndRedundancy": false,
+      "checkReadability": true,
+      "maxSentenceLength": 140,
+      "maxCommasPerSentence": 6,
+      "maxConsecutiveNoParticles": 4,
+      "maxConsecutiveKanji": 10,
+      "checkPlatformDependentChars": true,
+      "autoFixPlatformDependentChars": true,
+      "expandCircledNumbers": true,
+      "expandRomanNumerals": true
     }
   }
 }

@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ルール詳細設定エディタ - DocxLinter"
         Icon="pack://application:,,,/Assets/app.ico"
-        Width="780" Height="620"
+        Width="860" Height="660"
         MinWidth="660" MinHeight="500"
         WindowStartupLocation="CenterOwner"
         FontFamily="Yu Gothic UI, Meiryo UI, Segoe UI"
@@ -31,6 +31,7 @@
                         <CheckBox Content="ヘッダー / フッター領域を除外する" IsChecked="{Binding Profile.Options.IgnoreHeadersAndFooters}" Margin="0,4" />
                         <CheckBox Content="テキストボックス内の段落を除外する" IsChecked="{Binding Profile.Options.IgnoreTextBoxes}" Margin="0,4" />
                         <CheckBox Content="図を含む段落に本文用の字下げルールを適用しない (保護)" IsChecked="{Binding Profile.Options.ProtectParagraphsWithDrawingsFromBodyIndent}" Margin="0,4" />
+                        <CheckBox Content="Word で開いたときにフィールド更新の確認ダイアログを表示する (updateFields)" IsChecked="{Binding Profile.Options.UpdateFieldsOnOpen}" Margin="0,4" />
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -104,6 +105,9 @@
                         <CheckBox Content="図番欠落時に自動追加する (FIG-01)" IsChecked="{Binding Profile.Rules.Figures.AutoAddMissingCaption}" Margin="20,2" />
                         <CheckBox Content="手打ち図番を SEQ フィールドへ変換する (FIG-02)" IsChecked="{Binding Profile.Rules.Figures.ConvertManualCaptionToField}" Margin="20,2" />
                         <CheckBox Content="本文中の図参照を REF フィールドへ更新する (FIG-03)" IsChecked="{Binding Profile.Rules.Figures.AutoUpdateCrossReferences}" Margin="20,2" />
+                        <CheckBox Content="背面・折り返しなし図と本文の重なりを防止する (FIG-06 「上下」折り返し変換)" IsChecked="{Binding Profile.Rules.Figures.AutoFixBehindTextOverlap}" Margin="20,2" />
+                        <CheckBox Content="行内図を含む段落の「行間：固定値」による重なり・欠けを自動補正する (FIG-06)" IsChecked="{Binding Profile.Rules.Figures.FixInlineExactLineSpacing}" Margin="20,2" />
+                        <CheckBox Content="図と図番キャプションをグループ化して一体化する (FIG-07 / FIG-01・02連動)" IsChecked="{Binding Profile.Rules.Figures.GroupFigureWithCaption}" Margin="20,2" />
                         <StackPanel Orientation="Horizontal" Margin="20,6,0,10">
                             <TextBlock Text="ラベル:" VerticalAlignment="Center" Margin="0,0,6,0" />
                             <TextBox Width="65" Text="{Binding Profile.Rules.Figures.LabelPrefix}" Padding="4,2" Margin="0,0,12,0" />
@@ -120,6 +124,7 @@
                         <CheckBox Content="本文中の表参照を REF フィールドへ更新する (TBL-03)" IsChecked="{Binding Profile.Rules.Tables.AutoUpdateCrossReferences}" Margin="20,2" />
                         <CheckBox Content="先頭行を「タイトル行の繰り返し」に設定する (TBL-04)" IsChecked="{Binding Profile.Rules.Tables.AutoFixRepeatHeaderRow}" Margin="20,2" />
                         <CheckBox Content="行のページ跨ぎ分割を防止する (TBL-04)" IsChecked="{Binding Profile.Rules.Tables.AutoFixPreventRowSplit}" Margin="20,2" />
+                        <CheckBox Content="大きな図を含む表の行高さ「固定値」を「最小値」へ補正して重なりを防ぐ (TBL-04)" IsChecked="{Binding Profile.Rules.Tables.FixFixedRowHeightWithDrawings}" Margin="20,2" />
                         <StackPanel Orientation="Horizontal" Margin="20,6,0,4">
                             <TextBlock Text="ラベル:" VerticalAlignment="Center" Margin="0,0,6,0" />
                             <TextBox Width="65" Text="{Binding Profile.Rules.Tables.LabelPrefix}" Padding="4,2" Margin="0,0,12,0" />
@@ -154,6 +159,89 @@
                         <CheckBox Content="残存している Word コメントをすべて削除する (SEC-02 自動除去)" IsChecked="{Binding Profile.Rules.Security.AutoFixComments}" Margin="20,2" />
                         <CheckBox Content="未承諾の変更履歴 (Track Changes) をすべて確定する (SEC-03 自動確定)" IsChecked="{Binding Profile.Rules.Security.AutoFixTrackedChanges}" Margin="20,2" />
                         <CheckBox Content="非表示の隠し文字 (&lt;w:vanish/&gt;) を削除する (SEC-04 自動除去)" IsChecked="{Binding Profile.Rules.Security.AutoFixHiddenText}" Margin="20,2" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 6: 文章校正 (PRS) -->
+            <TabItem Header="文章校正 (PRS)">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <CheckBox Content="日本語文章校正ルール (PRS-01 〜 PRS-06) を有効にする" IsChecked="{Binding Profile.Rules.Prose.Enabled}" FontWeight="SemiBold" Margin="0,0,0,10" />
+
+                        <TextBlock Text="文体（敬体・常体）の統一 (PRS-01)" FontWeight="SemiBold" FontSize="13.5" Margin="0,2,0,6" />
+                        <CheckBox Content="敬体（です・ます調）と常体（だ・である調）の混在を検出する" IsChecked="{Binding Profile.Rules.Prose.CheckWritingStyleMix}" Margin="0,2" />
+                        <CheckBox Content="PRS-01 を自動修正対象にする（文末の自動変換）" IsChecked="{Binding Profile.Rules.Prose.AutoFixWritingStyleMix}" Margin="20,2,0,4" />
+                        <StackPanel Orientation="Horizontal" Margin="20,2,0,8">
+                            <TextBlock Text="基準文体 (Auto=多数派に合わせる):" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <ComboBox Width="120" ItemsSource="{Binding WritingStyles}" SelectedItem="{Binding Profile.Rules.Prose.PreferredWritingStyle}" />
+                        </StackPanel>
+
+                        <Separator Margin="0,6" />
+                        <TextBlock Text="表記ゆれ・用語統一・カスタム用語辞書 (PRS-02)" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,6" />
+                        <CheckBox Content="表記ゆれ・用語統一チェックを有効にする" IsChecked="{Binding Profile.Rules.Prose.UnifyOrthographyAndTerms}" Margin="0,2" />
+                        <CheckBox Content="PRS-02 を自動修正対象にする" IsChecked="{Binding Profile.Rules.Prose.AutoFixOrthographyAndTerms}" Margin="20,2" />
+                        <CheckBox Content="補助動詞・形式名詞のひらがな開き (出来る→できる / 致します→いたします 等)" IsChecked="{Binding Profile.Rules.Prose.OpenAuxiliaryKanjiToHiragana}" Margin="20,2" />
+                        <StackPanel Orientation="Horizontal" Margin="20,2">
+                            <CheckBox Content="カタカナ語末尾の長音符を統一する:" IsChecked="{Binding Profile.Rules.Prose.UnifyKatakanaProlongedSound}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <ComboBox Width="115" ItemsSource="{Binding KatakanaBarStyles}" SelectedItem="{Binding Profile.Rules.Prose.KatakanaBarStyle}" />
+                        </StackPanel>
+                        <CheckBox Content="文書内の表記ゆれ（インターフェース/インタフェース、行う/行なう 等）を多数派へ統一する" IsChecked="{Binding Profile.Rules.Prose.DetectIntraDocumentVariants}" Margin="20,2,0,6" />
+
+                        <DockPanel Margin="20,4,0,4">
+                            <TextBlock DockPanel.Dock="Left" Text="カスタム用語辞書 (NG表記 → 推奨表記):" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                                <Button Content="＋ 用語追加" Click="AddCustomTerm_Click" Padding="8,2" Margin="0,0,6,0" />
+                                <Button Content="選択行を削除" Click="RemoveCustomTerm_Click" Padding="8,2" />
+                            </StackPanel>
+                        </DockPanel>
+                        <DataGrid x:Name="CustomTermsGrid"
+                                  ItemsSource="{Binding CustomTerms}"
+                                  AutoGenerateColumns="False"
+                                  CanUserAddRows="False"
+                                  Height="120"
+                                  Margin="20,0,0,8"
+                                  HeadersVisibility="Column"
+                                  GridLinesVisibility="Horizontal">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="NG表記 (置換前)" Binding="{Binding Source, UpdateSourceTrigger=PropertyChanged}" Width="*" />
+                                <DataGridTextColumn Header="推奨表記 (置換後)" Binding="{Binding Target, UpdateSourceTrigger=PropertyChanged}" Width="*" />
+                                <DataGridTextColumn Header="備考" Binding="{Binding Note, UpdateSourceTrigger=PropertyChanged}" Width="140" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+
+                        <Separator Margin="0,6" />
+                        <TextBlock Text="括弧対応・誤用/ら抜き/重言・可読性・環境依存文字 (PRS-03 〜 PRS-06)" FontWeight="SemiBold" FontSize="13.5" Margin="0,4,0,6" />
+                        <CheckBox Content="括弧・引用符（「」『』（）【】等）の対応不一致・入れ子ねじれを検出する (PRS-03)" IsChecked="{Binding Profile.Rules.Prose.CheckBracketPairing}" Margin="0,2" />
+                        <CheckBox Content="ら抜き言葉・い抜き言葉・重言・冗長表現を検出する (PRS-04)" IsChecked="{Binding Profile.Rules.Prose.CheckGrammarAndRedundancy}" Margin="0,2" />
+                        <CheckBox Content="PRS-04 を自動修正対象にする" IsChecked="{Binding Profile.Rules.Prose.AutoFixGrammarAndRedundancy}" Margin="20,2,0,4" />
+
+                        <CheckBox Content="可読性チェック（長文・読点過多・「の」連続・漢字連続）を有効にする (PRS-05)" IsChecked="{Binding Profile.Rules.Prose.CheckReadability}" Margin="0,2" />
+                        <WrapPanel Margin="20,2,0,6">
+                            <StackPanel Orientation="Horizontal" Margin="0,2,14,2">
+                                <TextBlock Text="1文最大文字数:" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                <TextBox Width="50" Text="{Binding Profile.Rules.Prose.MaxSentenceLength}" Padding="3,2" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,2,14,2">
+                                <TextBlock Text="読点上限:" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                <TextBox Width="40" Text="{Binding Profile.Rules.Prose.MaxCommasPerSentence}" Padding="3,2" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,2,14,2">
+                                <TextBlock Text="「の」連続上限:" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                <TextBox Width="40" Text="{Binding Profile.Rules.Prose.MaxConsecutiveNoParticles}" Padding="3,2" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,2,0,2">
+                                <TextBlock Text="漢字連続上限:" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                <TextBox Width="40" Text="{Binding Profile.Rules.Prose.MaxConsecutiveKanji}" Padding="3,2" />
+                            </StackPanel>
+                        </WrapPanel>
+
+                        <CheckBox Content="環境依存文字・丸数字・組文字・単位記号を検出する (PRS-06)" IsChecked="{Binding Profile.Rules.Prose.CheckPlatformDependentChars}" Margin="0,2" />
+                        <StackPanel Orientation="Horizontal" Margin="20,2,0,4">
+                            <CheckBox Content="自動展開する" IsChecked="{Binding Profile.Rules.Prose.AutoFixPlatformDependentChars}" Margin="0,0,14,0" />
+                            <CheckBox Content="丸数字 (①→(1))" IsChecked="{Binding Profile.Rules.Prose.ExpandCircledNumbers}" Margin="0,0,14,0" />
+                            <CheckBox Content="ローマ数字 (Ⅰ→I)" IsChecked="{Binding Profile.Rules.Prose.ExpandRomanNumerals}" />
+                        </StackPanel>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

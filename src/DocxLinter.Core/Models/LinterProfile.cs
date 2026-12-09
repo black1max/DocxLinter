@@ -169,6 +169,7 @@ public sealed class ProfileOptions
     public bool IgnoreHeadersAndFooters { get; set; } = true;
     public bool IgnoreTextBoxes { get; set; } = true;
     public bool ProtectParagraphsWithDrawingsFromBodyIndent { get; set; } = true;
+    public bool UpdateFieldsOnOpen { get; set; }
 }
 
 public sealed class RulesConfig
@@ -185,6 +186,7 @@ public sealed class RulesConfig
     public TablesRuleConfig Tables { get; set; } = new();
     public TextNormalizationConfig TextNormalization { get; set; } = new();
     public SecurityInspectionConfig Security { get; set; } = new();
+    public ProseProofreadingConfig Prose { get; set; } = new();
 }
 
 public sealed class PseudoIndentRuleConfig
@@ -306,6 +308,11 @@ public sealed class FiguresRuleConfig
     public bool RequireKeepWithNext { get; set; } = true;
     public double MinImageWidthPt { get; set; } = 50;
     public double MinImageHeightPt { get; set; } = 50;
+    public bool PreventBehindTextOverlap { get; set; } = true;
+    public bool AutoFixBehindTextOverlap { get; set; } = true;
+    public bool FixInlineExactLineSpacing { get; set; } = true;
+    public bool GroupFigureWithCaption { get; set; } = true;
+    public bool AutoFixGroupFigureWithCaption { get; set; } = true;
 }
 
 public sealed class TemplateStyleSnapshot
@@ -367,6 +374,7 @@ public sealed class TablesRuleConfig
     public string ChapterSeparator { get; set; } = "-";
     public string Alignment { get; set; } = "Center";
     public bool RequireKeepCaptionWithTable { get; set; } = true;
+    public bool FixFixedRowHeightWithDrawings { get; set; } = true;
 }
 
 public sealed class TextNormalizationConfig
@@ -397,4 +405,53 @@ public sealed class SecurityInspectionConfig
     public bool AutoFixTrackedChanges { get; set; }
     public bool InspectHiddenText { get; set; } = true;
     public bool AutoFixHiddenText { get; set; }
+}
+
+public sealed class ProseProofreadingConfig
+{
+    public bool Enabled { get; set; } = true;
+
+    // PRS-01: 文体の混在チェック (敬体 vs 常体)
+    public bool CheckWritingStyleMix { get; set; } = true;
+    public bool AutoFixWritingStyleMix { get; set; }
+    public string PreferredWritingStyle { get; set; } = "Auto"; // "Auto" | "DesuMasu" | "DaDearu"
+
+    // PRS-02: 表記ゆれ・ひらがな開き・カタカナ長音統一・カスタム用語辞書
+    public bool UnifyOrthographyAndTerms { get; set; } = true;
+    public bool AutoFixOrthographyAndTerms { get; set; } = true;
+    public bool OpenAuxiliaryKanjiToHiragana { get; set; } = true;
+    public bool UnifyKatakanaProlongedSound { get; set; } = true;
+    public string KatakanaBarStyle { get; set; } = "WithBar"; // "WithBar" | "WithoutBar"
+    public bool DetectIntraDocumentVariants { get; set; } = true;
+    public List<TermReplacementEntry> CustomTerms { get; set; } = [];
+
+    // PRS-03: 括弧・引用符の対応不一致検出
+    public bool CheckBracketPairing { get; set; } = true;
+
+    // PRS-04: 日本語の定番誤用・ら抜き/い抜き言葉・重言・冗長表現
+    public bool CheckGrammarAndRedundancy { get; set; } = true;
+    public bool AutoFixGrammarAndRedundancy { get; set; }
+    public bool DetectRaNukiAndINuki { get; set; } = true;
+    public bool DetectTautology { get; set; } = true;
+    public bool DetectRedundantExpressions { get; set; } = true;
+
+    // PRS-05: 可読性チェック (一文の長さ・読点過多・「の」連続・漢字連続)
+    public bool CheckReadability { get; set; } = true;
+    public int MaxSentenceLength { get; set; } = 100;
+    public int MaxCommasPerSentence { get; set; } = 4;
+    public int MaxConsecutiveNoParticles { get; set; } = 3;
+    public int MaxConsecutiveKanji { get; set; } = 8;
+
+    // PRS-06: 環境依存文字・丸数字・組文字・ローマ数字の検出と展開
+    public bool CheckPlatformDependentChars { get; set; } = true;
+    public bool AutoFixPlatformDependentChars { get; set; } = true;
+    public bool ExpandCircledNumbers { get; set; } = true;
+    public bool ExpandRomanNumerals { get; set; } = true;
+}
+
+public sealed class TermReplacementEntry
+{
+    public string Source { get; set; } = "";
+    public string Target { get; set; } = "";
+    public string? Note { get; set; }
 }

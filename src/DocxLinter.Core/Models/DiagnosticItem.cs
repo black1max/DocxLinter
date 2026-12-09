@@ -38,7 +38,14 @@ public enum FixKind
     ScrubDocumentMetadata,
     RemoveExistingComments,
     AcceptExistingRevisions,
-    RemoveHiddenText
+    RemoveHiddenText,
+    UnifyWritingStyle,
+    ApplyProseTermReplacement,
+    FixGrammarAndRedundancy,
+    ExpandPlatformDependentChars,
+    ConvertFloatingFigureWrapToTopAndBottom,
+    FixInlineFigureExactLineSpacing,
+    GroupFigureAndExistingCaption
 }
 
 public sealed class PropertyComparison

@@ -17,6 +17,9 @@ public sealed class TableContext
     public bool NeedsCantSplit { get; set; }
     public bool NeedsAlignmentFix { get; set; }
     public bool NeedsCaptionKeepNext { get; set; }
+    public bool NeedsExistingSeqCacheSync { get; set; }
+    public bool NeedsRowHeightUnclipForDrawing { get; set; }
+    public bool NeedsCellFloatingWrapFix { get; set; }
 }
 
 public sealed class TableAndCrossRefResolution
@@ -132,6 +135,7 @@ public sealed class TableAndCrossRefResolver
             int? captionParaIdx = null;
             bool hasCaption = false;
             bool isManualCaption = false;
+            bool needsSeqCacheSync = false;
             string? oldLabel = null;
             string captionTitle = "";
             string? existingBmName = null;
@@ -173,6 +177,16 @@ public sealed class TableAndCrossRefResolver
                     existingBmName = adjacent.Descendants<BookmarkStart>()
                         .Select(b => b.Name?.Value)
                         .FirstOrDefault(n => !string.IsNullOrEmpty(n) && n.StartsWith("_Ref", StringComparison.Ordinal));
+
+                    if (hasSeq)
+                    {
+                        var normOld = oldLabel is not null ? NormalizeLabelForCompare(oldLabel) : "";
+                        var normExp = NormalizeLabelForCompare(expectedLabel);
+                        if (existingBmName is null || !string.Equals(normOld, normExp, StringComparison.Ordinal))
+                        {
+                            needsSeqCacheSync = true;
+                        }
+                    }
                 }
             }
 
@@ -199,6 +213,39 @@ public sealed class TableAndCrossRefResolver
             bool needsKeepNext = config.RequireKeepCaptionWithTable && captionAbove &&
                                  captionStyle is not null && !captionStyle.KeepNext;
 
+            bool needsRowHeightUnclip = false;
+            bool needsCellFloatingWrap = false;
+            if (config.FixFixedRowHeightWithDrawings)
+            {
+                foreach (var row in rows)
+                {
+                    double maxRowDrawingPt = 0;
+                    foreach (var cellPara in row.Descendants<Paragraph>())
+                    {
+                        ParagraphProtectionInfo cellProt = paraToIndex.TryGetValue(cellPara, out var cpIdx)
+                            ? protections[cpIdx]
+                            : OpenXmlHelpers.AnalyzeProtection(cellPara);
+                        if (cellProt.HasDrawing && !cellProt.IsFullPageBackgroundDrawing)
+                        {
+                            maxRowDrawingPt = Math.Max(maxRowDrawingPt, cellProt.MaxImageHeightPt);
+                            if (cellProt.HasBehindTextOrNoWrapDrawing)
+                            {
+                                needsCellFloatingWrap = true;
+                            }
+                        }
+                    }
+
+                    if (maxRowDrawingPt > 0 &&
+                        row.TableRowProperties?.GetFirstChild<TableRowHeight>() is { } trh &&
+                        trh.HeightType?.Value == HeightRuleValues.Exact &&
+                        trh.Val?.Value is uint hTwips &&
+                        OpenXmlHelpers.PointsToTwips(maxRowDrawingPt) + 80 > (int)hTwips)
+                    {
+                        needsRowHeightUnclip = true;
+                    }
+                }
+            }
+
             var entry = new FigureMapEntry
             {
                 FigureParagraphIndex = captionParaIdx ?? lastTopParagraphIndex,
@@ -224,7 +271,10 @@ public sealed class TableAndCrossRefResolver
                 NeedsHeaderRowRepeat = needsHeader,
                 NeedsCantSplit = needsCantSplit,
                 NeedsAlignmentFix = needsAlign,
-                NeedsCaptionKeepNext = needsKeepNext
+                NeedsCaptionKeepNext = needsKeepNext,
+                NeedsExistingSeqCacheSync = needsSeqCacheSync,
+                NeedsRowHeightUnclipForDrawing = needsRowHeightUnclip,
+                NeedsCellFloatingWrapFix = needsCellFloatingWrap
             });
 
             tableByBookmark[bmName] = entry;

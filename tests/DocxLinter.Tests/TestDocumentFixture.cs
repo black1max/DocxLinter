@@ -7,9 +7,10 @@ using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
 
 namespace DocxLinter.Core.Services;
 
-public static class SampleDocumentGenerator
+internal static class SampleDocumentGenerator
 {
     private static int _nextDrawingId;
+
     public static void GenerateSampleDocument(string outputPath)
     {
         var dir = Path.GetDirectoryName(outputPath);
@@ -75,6 +76,13 @@ public static class SampleDocumentGenerator
         // Bullet list with fragmented numIds (STR-03)
         body.AppendChild(CreateNumberedParagraph("Normal", 1, 0, "箇条書き項目 A"));
         body.AppendChild(CreateNumberedParagraph("Normal", 2, 0, "箇条書き項目 B（別numId）"));
+
+        // Chapter 3: Japanese prose proofreading samples (PRS-01..PRS-06)
+        body.AppendChild(CreateStyledParagraph("Heading1", "3. 文章校正検証サンプル"));
+        body.AppendChild(CreatePlainParagraph("ここでは文章校正機能の動作を確認します。ただし一部は常体である。"));
+        body.AppendChild(CreatePlainParagraph("サーバ上のファイルを確認する事が出来ます。詳細は㈱サンプルの①を参照して下さい。"));
+        body.AppendChild(CreatePlainParagraph("この段落には「閉じ忘れの括弧が含まれています。"));
+        body.AppendChild(CreatePlainParagraph("まず最初に、画面が見れることを確認することが可能である。システムの設定の項目の内容の検証結果を確認します。"));
 
         mainPart.Document.Save();
     }

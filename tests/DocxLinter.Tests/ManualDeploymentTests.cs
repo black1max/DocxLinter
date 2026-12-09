@@ -157,5 +157,11 @@ public sealed class ManualDeploymentTests
             var text = File.ReadAllText(file);
             Assert.DoesNotContain("WordStyleCleaner", text, StringComparison.Ordinal);
         }
+
+        Assert.False(File.Exists(Path.Combine(root, "src", "DocxLinter.Core", "Services", "SampleDocumentGenerator.cs")));
+        Assert.DoesNotContain("GenerateSampleCommand", File.ReadAllText(Path.Combine(root, "src", "DocxLinter.App", "Views", "MainWindow.xaml")), StringComparison.Ordinal);
+        Assert.DoesNotContain("generate-sample", File.ReadAllText(Path.Combine(root, "src", "DocxLinter.Cli", "Program.cs")), StringComparison.Ordinal);
+        Assert.DoesNotContain("サンプル生成", File.ReadAllText(Path.Combine(root, "docs", "USER_MANUAL.md")), StringComparison.Ordinal);
+        Assert.DoesNotContain("generate-sample", File.ReadAllText(Path.Combine(root, "README.md")), StringComparison.Ordinal);
     }
 }

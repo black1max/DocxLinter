@@ -368,25 +368,6 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void GenerateSample()
-    {
-        var dlg = new SaveFileDialog
-        {
-            Filter = "Word 文書 (*.docx)|*.docx",
-            FileName = "sample_broken.docx",
-            Title = "サンプル .docx の保存先を選択"
-        };
-        if (dlg.ShowDialog() == true)
-        {
-            SampleDocumentGenerator.GenerateSampleDocument(dlg.FileName);
-            if (!LoadedFiles.Contains(dlg.FileName))
-                LoadedFiles.Add(dlg.FileName);
-            SelectedFile = dlg.FileName;
-            _ = AnalyzeAllAsync();
-        }
-    }
-
-    [RelayCommand]
     private void LoadRuleJson()
     {
         var dlg = new OpenFileDialog

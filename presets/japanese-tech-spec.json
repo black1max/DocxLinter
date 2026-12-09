@@ -91,6 +91,30 @@
       "requireKeepWithNext": true,
       "minImageWidthPt": 50,
       "minImageHeightPt": 50
+    },
+    "prose": {
+      "enabled": true,
+      "checkWritingStyleMix": true,
+      "autoFixWritingStyleMix": false,
+      "preferredWritingStyle": "Auto",
+      "unifyOrthographyAndTerms": true,
+      "autoFixOrthographyAndTerms": true,
+      "openAuxiliaryKanjiToHiragana": true,
+      "unifyKatakanaProlongedSound": true,
+      "katakanaBarStyle": "WithBar",
+      "detectIntraDocumentVariants": true,
+      "checkBracketPairing": true,
+      "checkGrammarAndRedundancy": true,
+      "autoFixGrammarAndRedundancy": false,
+      "checkReadability": true,
+      "maxSentenceLength": 100,
+      "maxCommasPerSentence": 4,
+      "maxConsecutiveNoParticles": 3,
+      "maxConsecutiveKanji": 8,
+      "checkPlatformDependentChars": true,
+      "autoFixPlatformDependentChars": true,
+      "expandCircledNumbers": true,
+      "expandRomanNumerals": true
     }
   }
 }

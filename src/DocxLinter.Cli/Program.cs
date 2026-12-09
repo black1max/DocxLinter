@@ -23,7 +23,6 @@ internal static class Program
                 "analyze" => RunAnalyze(args[1..]),
                 "clean" => RunClean(args[1..]),
                 "import-template" => RunImportTemplate(args[1..]),
-                "generate-sample" => RunGenerateSample(args[1..]),
                 "manual" => RunManual(),
                 _ => UnknownCommand(command)
             };
@@ -154,14 +153,6 @@ internal static class Program
         return 0;
     }
 
-    private static int RunGenerateSample(string[] args)
-    {
-        string outPath = args.Length > 0 ? args[0] : "sample_broken.docx";
-        SampleDocumentGenerator.GenerateSampleDocument(outPath);
-        Console.WriteLine($"サンプル文書を生成しました: {outPath}");
-        return 0;
-    }
-
     private static int RunManual()
     {
         string manualPath = Path.Combine(AppContext.BaseDirectory, "docs", "USER_MANUAL.md");
@@ -229,7 +220,6 @@ internal static class Program
               DocxLinter.Cli analyze <input.docx|dir> [--rule <preset.json>] [--report <out.csv|html|json>]
               DocxLinter.Cli clean <input.docx|dir> [--rule <preset.json>] [--mode clean|track|comment|report] [--out <path>]
               DocxLinter.Cli import-template <template.dotx|docx> --out <rule.json>
-              DocxLinter.Cli generate-sample <output.docx>
               DocxLinter.Cli manual
             """);
     }

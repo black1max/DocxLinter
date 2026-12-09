@@ -18,6 +18,7 @@ public partial class RuleEditorWindow : Window
 
     private void SaveJsonButton_Click(object sender, RoutedEventArgs e)
     {
+        ViewModel.CommitChanges();
         var dlg = new SaveFileDialog
         {
             Filter = "ルール定義 JSON (*.json)|*.json",
@@ -33,8 +34,24 @@ public partial class RuleEditorWindow : Window
 
     private void ApplyButton_Click(object sender, RoutedEventArgs e)
     {
+        ViewModel.CommitChanges();
         DialogResult = true;
         Close();
+    }
+
+    private void AddCustomTerm_Click(object sender, RoutedEventArgs e)
+    {
+        var item = ViewModel.AddCustomTerm();
+        CustomTermsGrid.SelectedItem = item;
+        CustomTermsGrid.ScrollIntoView(item);
+    }
+
+    private void RemoveCustomTerm_Click(object sender, RoutedEventArgs e)
+    {
+        if (CustomTermsGrid.SelectedItem is TermReplacementEntry item)
+        {
+            ViewModel.RemoveCustomTerm(item);
+        }
     }
 
     private void CancelButton_Click(object sender, RoutedEventArgs e)

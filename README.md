@@ -15,7 +15,7 @@ MS Word 文書（`.docx`）に混在する直接書式の上書き、スペー�
 
 ## 取扱説明書
 
-詳しい操作方法や全18ルールの解説は [docs/USER_MANUAL.md](docs/USER_MANUAL.md) を参照してください。ビルド後は実行ファイルと同じフォルダーの `docs\USER_MANUAL.md` に自動配置され、WPF アプリ内の **[ヘルプ (F1)]** ボタンまたは `F1` キーから直接閲覧できます。
+詳しい操作方法や全41ルールの解説（インデント・見出し・図表・図と図番のグループ化・背面図の重なり防止・セキュリティ・日本語文章校正 `PRS-01`〜`PRS-06`）は [docs/USER_MANUAL.md](docs/USER_MANUAL.md) を参照してください。ビルド後は実行ファイルと同じフォルダーの `docs\USER_MANUAL.md` に自動配置され、WPF アプリ内の **[ヘルプ (F1)]** ボタンまたは `F1` キーから直接閲覧できます。
 
 ## プロジェクト構成
 
@@ -61,9 +61,6 @@ dotnet test DocxLinter.slnx --no-restore -c Release
 ## CLI 使用例
 
 ```powershell
-# サンプル文書を生成
-dotnet run --project src/DocxLinter.Cli --no-build -- generate-sample C:\Users\<ユーザー名>\Documents\sample.docx
-
 # 診断とHTMLレポート出力
 dotnet run --project src/DocxLinter.Cli --no-build -- analyze C:\Users\<ユーザー名>\Documents\sample.docx --report C:\Users\<ユーザー名>\Documents\report.html
 
