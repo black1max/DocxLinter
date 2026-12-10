@@ -13,6 +13,13 @@ namespace DocxLinter.Core.Engine;
 
 public sealed class DocumentWriter
 {
+    private static readonly System.Text.Json.JsonSerializerOptions AuditJsonOptions = new()
+    {
+        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
     private static readonly Regex ManualHeadingPrefixRegex = new(
         @"^\s*(?:第\s*[0-9０-９]+\s*章\s*|[0-9０-９]+(?:\.[0-9０-９]+)*\.?[\s　]+)",
         RegexOptions.Compiled);
@@ -110,12 +117,8 @@ public sealed class DocumentWriter
                 FigureNumberMappings = analysis.FigureMappings,
                 TableNumberMappings = analysis.TableMappings
             };
-            var json = System.Text.Json.JsonSerializer.Serialize(audit, new System.Text.Json.JsonSerializerOptions
-            {
-                PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
-                WriteIndented = true
-            });
-            File.WriteAllText(auditPath, json);
+            var json = System.Text.Json.JsonSerializer.Serialize(audit, AuditJsonOptions);
+            File.WriteAllText(auditPath, json, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         }
 
         return new WriteResult
@@ -189,12 +192,14 @@ public sealed class DocumentWriter
         bool fieldsModified = false;
 
         // Track bookmark IDs and drawing/textbox IDs
+        var pageMetrics = OpenXmlHelpers.ResolveSectionPageMetrics(mainPart);
         int nextBookmarkId = body.Descendants<BookmarkStart>()
             .Select(b => int.TryParse(b.Id?.Value, out var id) ? id : 0)
             .DefaultIfEmpty(0)
             .Max() + 1;
         FigureGroupBuilder.FindMaxDrawingAndTextBoxIds(body, out uint nextDrawingId, out ushort nextTextBoxId);
         bool anyGroupsCreated = false;
+        var redirectedFigureParas = new Dictionary<Paragraph, Paragraph>();
 
         // 1. Style-level fixes first
         foreach (var diag in selected.Where(d => d.PartLocation == "Style"))
@@ -361,7 +366,8 @@ public sealed class DocumentWriter
 
                 case FixKind.AlignAndKeepFigureWithCaption:
                     ApplyFigureAlignAndKeep(
-                        p, fix.IntParam1 is int capIdx && capIdx > 0 && capIdx <= bodyParagraphs.Count ? bodyParagraphs[capIdx - 1] : null,
+                        redirectedFigureParas.GetValueOrDefault(p, p),
+                        fix.IntParam1 is int capIdx && capIdx > 0 && capIdx <= bodyParagraphs.Count ? bodyParagraphs[capIdx - 1] : null,
                         profile.Rules.Figures, fix.StringParam1 ?? "Center", fix.BoolParam1,
                         trackChanges, author, ref revIdCounter, revDate);
                     RecordFix(appliedFixes, diag);
@@ -428,9 +434,15 @@ public sealed class DocumentWriter
                     break;
 
                 case FixKind.ConvertFloatingFigureWrapToTopAndBottom:
-                    if (ApplyConvertFloatingWrapToTopAndBottom(p))
+                    if (FigureGroupBuilder.NormalizeFigureOverlapAndFooterSafety(
+                            p, pageMetrics, profile.Rules.Figures, ref nextDrawingId, out var effectiveFigPara))
                     {
                         wrapConvertedParas.Add(p);
+                        if (!ReferenceEquals(effectiveFigPara, p))
+                        {
+                            redirectedFigureParas[p] = effectiveFigPara;
+                            wrapConvertedParas.Add(effectiveFigPara);
+                        }
                         RecordFix(appliedFixes, diag);
                     }
                     break;
@@ -443,8 +455,9 @@ public sealed class DocumentWriter
         }
 
         // 3. Structural insertions (FIG-01 & TBL-01) and Figure Grouping (FIG-01/02/07)
-        foreach (var (figPara, diag) in delayedCaptionInserts)
+        foreach (var (origFigPara, diag) in delayedCaptionInserts)
         {
+            var figPara = redirectedFigureParas.GetValueOrDefault(origFigPara, origFigPara);
             var fix = diag.Fix!;
             EnsureCaptionStyleExists(mainPart, profile.Rules.Figures.CaptionStyleId);
             var capPara = BuildNewCaptionParagraph(
@@ -461,7 +474,7 @@ public sealed class DocumentWriter
             if (profile.Rules.Figures.GroupFigureWithCaption &&
                 profile.Rules.Figures.AutoFixGroupFigureWithCaption &&
                 FigureGroupBuilder.GroupFigureWithCaptionParagraph(
-                    figPara, capPara, profile.Rules.Figures, ref nextDrawingId, ref nextTextBoxId))
+                    figPara, capPara, profile.Rules.Figures, ref nextDrawingId, ref nextTextBoxId, pageMetrics))
             {
                 anyGroupsCreated = true;
                 RecordFix(appliedFixes, diag);
@@ -490,8 +503,9 @@ public sealed class DocumentWriter
             RecordFix(appliedFixes, diag);
         }
 
-        foreach (var (figPara, oldCapPara, convertManual, diag) in delayedFigureGroupings)
+        foreach (var (origFigPara, oldCapPara, convertManual, diag) in delayedFigureGroupings)
         {
+            var figPara = redirectedFigureParas.GetValueOrDefault(origFigPara, origFigPara);
             var fix = diag.Fix!;
             EnsureCaptionStyleExists(mainPart, profile.Rules.Figures.CaptionStyleId);
             Paragraph capForGroup;
@@ -514,7 +528,7 @@ public sealed class DocumentWriter
             }
 
             if (FigureGroupBuilder.GroupFigureWithCaptionParagraph(
-                    figPara, capForGroup, profile.Rules.Figures, ref nextDrawingId, ref nextTextBoxId))
+                    figPara, capForGroup, profile.Rules.Figures, ref nextDrawingId, ref nextTextBoxId, pageMetrics))
             {
                 anyGroupsCreated = true;
                 if (trackChanges)

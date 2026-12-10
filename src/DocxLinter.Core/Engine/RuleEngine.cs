@@ -66,11 +66,12 @@ public sealed class RuleEngine
         // 1. Style-level rules (STY-03, STY-04, PAR-03 on Heading styles)
         EvaluateStyleLevelRules(mainPart, styleResolver, usedStyleIds, profile, filePath, result.Diagnostics);
 
-        // 1b. Floating / Behind-Text figure layout zone analysis
+        // 1b. Section page metrics & Floating / Front / Behind-Text figure layout zone analysis
+        var pageMetrics = OpenXmlHelpers.ResolveSectionPageMetrics(mainPart);
         var floatingZones = OpenXmlHelpers.AnalyzeFloatingZones(
-            bodyParagraphs, bodyStyles, bodyProtections, profile.Rules.Figures);
+            bodyParagraphs, bodyStyles, bodyProtections, profile.Rules.Figures, pageMetrics);
 
-        // 2. Figure & Cross-Ref resolution (FIG-01..FIG-06)
+        // 2. Figure & Cross-Ref resolution (FIG-01..FIG-07)
         var figResolution = new CaptionAndCrossRefResolver().Resolve(
             bodyParagraphs, bodyStyles, bodyProtections, profile.Rules.Figures, numbering, floatingZones);
         result.TotalFigures = figResolution.Figures.Count;
@@ -919,6 +920,37 @@ public sealed class RuleEngine
                 });
             }
 
+            // FIG-06 (non-qualifying opaque Front/Floating drawing e.g. wide strip <50pt height, or footer-overflowing drawing)
+            if (profile.Rules.Figures.Enabled &&
+                profile.Rules.Figures.PreventBehindTextOverlap &&
+                floatingZones.ParagraphsNeedingWrapConversion.Contains(i) &&
+                !prot.IsQualifyingFigure(profile.Rules.Figures.MinImageWidthPt, profile.Rules.Figures.MinImageHeightPt))
+            {
+                diagnostics.Add(new DiagnosticItem
+                {
+                    FilePath = filePath,
+                    ParagraphIndex = pNum,
+                    PartLocation = partLoc,
+                    RuleId = "FIG-06",
+                    RuleName = "前面・浮動図の本文隠れ・フッター重なり防止",
+                    Severity = DiagnosticSeverity.Warning,
+                    Message = "「前面」または浮動配置の図が本文を隠すか、フッター領域へはみ出す恐れがあります",
+                    ExcerptText = excerpt,
+                    CanAutoFix = true,
+                    IsSelected = profile.Rules.Figures.AutoFixBehindTextOverlap,
+                    Comparisons =
+                    [
+                        new PropertyComparison
+                        {
+                            PropertyName = "図の配置・サイズ",
+                            CurrentEffectiveValue = "前面 / 浮動配置",
+                            ExpectedOrFixedValue = "専用段落の行内図 (inline) / 印字領域内へ自動調整"
+                        }
+                    ],
+                    Fix = new FixDescriptor { Kind = FixKind.ConvertFloatingFigureWrapToTopAndBottom }
+                });
+            }
+
             // IND-05: Chapter / Section / Subsection hierarchical body indentation & style
             if (profile.Rules.HierarchicalBody.Enabled &&
                 !inNoWrapZone &&
@@ -1275,19 +1307,19 @@ public sealed class RuleEngine
                     ParagraphIndex = e.FigureParagraphIndex,
                     PartLocation = "Body",
                     RuleId = "FIG-06",
-                    RuleName = "背面・浮動図と文章の重なり防止",
+                    RuleName = "前面・背面・浮動図の本文隠れ・フッター重なり防止",
                     Severity = DiagnosticSeverity.Warning,
-                    Message = $"レイアウトが「背面」または折り返しなしの図({e.NewLabel})に十分な余白がなく、本文・図番と重なる恐れがあります",
-                    ExcerptText = $"[背面/浮動図] {e.NewLabel}",
+                    Message = $"図({e.NewLabel})が「前面／背面」またはページ下部フッターと重なる配置になっているため、行内フロー化・サイズ調整を行います",
+                    ExcerptText = $"[前面/背面/浮動図] {e.NewLabel}",
                     CanAutoFix = true,
                     IsSelected = cfg.AutoFixBehindTextOverlap,
                     Comparisons =
                     [
                         new PropertyComparison
                         {
-                            PropertyName = "図の折り返し配置",
-                            CurrentEffectiveValue = "背面 / 文字列の折り返しなし (wrapNone)",
-                            ExpectedOrFixedValue = "上下 (wrapTopAndBottom / 前面)"
+                            PropertyName = "図の折り返し・位置",
+                            CurrentEffectiveValue = "前面 / 背面 / 浮動配置",
+                            ExpectedOrFixedValue = "行内フロー化 (inline) / 上下配置・印字領域内へ調整"
                         }
                     ],
                     Fix = new FixDescriptor

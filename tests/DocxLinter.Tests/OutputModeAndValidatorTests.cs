@@ -116,4 +116,31 @@ public sealed class OutputModeAndValidatorTests : IDisposable
         Assert.Equal(0, cleanRes.AppliedCount);
         Assert.Equal(0, cleanRes.ValidationErrorCount);
     }
+
+    [Fact]
+    public void AuditLogJson_ContainsUnescapedFullWidthJapaneseCharacters()
+    {
+        var samplePath = Path.Combine(_tempDir, "audit_unicode.docx");
+        SampleDocumentGenerator.GenerateSampleDocument(samplePath);
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var analysis = orch.AnalyzeFile(samplePath, profile);
+
+        var cleanRes = orch.ApplyAndWrite(samplePath, analysis, profile, new OutputOptions
+        {
+            Mode = OutputMode.Clean,
+            OutputPath = Path.Combine(_tempDir, "audit_unicode_cleaned.docx"),
+            WriteAuditLog = true
+        });
+
+        Assert.NotNull(cleanRes.AuditLogPath);
+        Assert.True(File.Exists(cleanRes.AuditLogPath));
+        var json = File.ReadAllText(cleanRes.AuditLogPath!, System.Text.Encoding.UTF8);
+
+        Assert.Contains("日本語技術仕様書・標準ルール", json);
+        Assert.Contains("図 1-1", json);
+        Assert.DoesNotContain("\\u30", json, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\\u56", json, StringComparison.OrdinalIgnoreCase);
+    }
 }

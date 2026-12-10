@@ -238,14 +238,14 @@ public sealed class CrossRefAndFigureTests : IDisposable
         using (var outDoc = WordprocessingDocument.Open(cleanOut, false))
         {
             var body = outDoc.MainDocumentPart!.Document!.Body!;
-            var anchor = body.Descendants<DW.Anchor>().First();
-            Assert.Null(anchor.GetFirstChild<DW.WrapNone>());
-            Assert.NotNull(anchor.GetFirstChild<DW.WrapTopBottom>());
-            Assert.False(anchor.BehindDoc?.Value ?? false);
+            Assert.Empty(body.Descendants<DW.WrapNone>());
+            Assert.NotEmpty(body.Descendants<DW.Inline>());
 
-            // Anchor paragraph with body text must NOT be center-aligned by FIG-04
-            var figPara = body.Elements<Paragraph>().ElementAt(1);
-            Assert.NotEqual(JustificationValues.Center, figPara.ParagraphProperties?.Justification?.Val?.Value);
+            // Floating figure was extracted into its own centered inline paragraph; original body text remains uncentered
+            var paras = body.Elements<Paragraph>().ToList();
+            var textPara = paras.First(p => OpenXmlHelpers.GetParagraphPlainText(p).Contains("同じ段落にある本文テキスト"));
+            Assert.NotEqual(JustificationValues.Center, textPara.ParagraphProperties?.Justification?.Val?.Value);
+            Assert.Empty(textPara.Descendants<Drawing>());
 
             var errs = new OpenXmlValidator(FileFormatVersions.Office2019).Validate(outDoc).ToList();
             Assert.Empty(errs);
@@ -583,9 +583,144 @@ public sealed class CrossRefAndFigureTests : IDisposable
         var trackWrite = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.TrackChanges, OutputPath = trackOut });
         Assert.True(trackWrite.ValidationErrorCount == 0, string.Join("\n", trackWrite.ValidationErrors));
 
-        // CommentsOnly mode on already-grouped document
+        // TrackChanges mode on already-grouped document -> CommentsOnly
         var commentOut = Path.Combine(_tempDir, "fig07_commented.docx");
         var commentWrite = orch.ApplyAndWrite(cleanOut, after, profile, new OutputOptions { Mode = OutputMode.CommentsOnly, OutputPath = commentOut });
         Assert.True(commentWrite.ValidationErrorCount == 0, string.Join("\n", commentWrite.ValidationErrors));
+    }
+
+    [Fact]
+    public void FrontOfTextFigure_WithBodyTextAndPartialSpacers_ExtractsToInlineAndNeverHidesText()
+    {
+        var path = Path.Combine(_tempDir, "front_of_text.docx");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+            var body = main.Document.Body!;
+
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. 前面レイアウト検証"));
+
+            // Front-of-text (behindDoc="0", wrapNone) inside a body-text paragraph with partial empty lines
+            var frontPara = CreateBehindTextAnchorParagraph(3000000L, 2000000L, "FrontFig1", "前面図に隠れていた本文テキストです。");
+            frontPara.Descendants<DW.Anchor>().First().BehindDoc = false;
+            body.AppendChild(frontPara);
+            body.AppendChild(new Paragraph());
+            body.AppendChild(new Paragraph());
+
+            // Wide front-of-text strip (300pt x 30pt, <50pt height)
+            var stripPara = CreateBehindTextAnchorParagraph(300 * 12700L, 30 * 12700L, "FrontStrip");
+            stripPara.Descendants<DW.Anchor>().First().BehindDoc = false;
+            body.AppendChild(stripPara);
+            body.AppendChild(SampleDocumentGenerator.CreatePlainParagraph("直後の本文テキストです。"));
+
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        Assert.Equal(2, res.Diagnostics.Count(d => d.RuleId == "FIG-06"));
+
+        var cleanOut = Path.Combine(_tempDir, "front_of_text_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var bodyOut = outDoc.MainDocumentPart!.Document!.Body!;
+        Assert.Empty(bodyOut.Descendants<DW.Anchor>());
+        Assert.Empty(bodyOut.Descendants<DW.WrapNone>());
+        Assert.Equal(2, bodyOut.Descendants<DW.Inline>().Count());
+        Assert.Single(bodyOut.Descendants<WPG.WordprocessingGroup>());
+    }
+
+    [Fact]
+    public void OversizedAndFloatingFiguresNearFooter_ScaleToFitBodyAndConvertToInline_PreventingFooterOverlap()
+    {
+        var path = Path.Combine(_tempDir, "footer_overflow.docx");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+
+            var footerPart = main.AddNewPart<FooterPart>();
+            footerPart.Footer = new Footer(
+                new Paragraph(new Run(new Text("フッター1行目"))),
+                new Paragraph(new Run(new Text("フッター2行目"))),
+                new Paragraph(new Run(new Text("フッター3行目"))));
+            var footerRefId = main.GetIdOfPart(footerPart);
+
+            var body = main.Document.Body!;
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. フッター重なり検証"));
+
+            // 1. Oversized figure (400pt x 720pt) that would overlap footer unless scaled down
+            body.AppendChild(SampleDocumentGenerator.CreateDrawingParagraph(400 * 12700L, 720 * 12700L, "OversizedFig"));
+
+            // 2. WrapTopBottom floating figure anchored near bottom of page (Y = 700pt relative to Page)
+            var anchor = new DW.Anchor(
+                new DW.SimplePosition { X = 0L, Y = 0L },
+                new DW.HorizontalPosition(new DW.PositionOffset("0")) { RelativeFrom = DW.HorizontalRelativePositionValues.Column },
+                new DW.VerticalPosition(new DW.PositionOffset((700 * 12700L).ToString())) { RelativeFrom = DW.VerticalRelativePositionValues.Page },
+                new DW.Extent { Cx = 300 * 12700L, Cy = 180 * 12700L },
+                new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
+                new DW.WrapTopBottom(),
+                new DW.DocProperties { Id = 55U, Name = "TopBottomFig" },
+                new DW.NonVisualGraphicFrameDrawingProperties(new A.GraphicFrameLocks { NoChangeAspect = true }),
+                new A.Graphic(
+                    new A.GraphicData(
+                        new PIC.Picture(
+                            new PIC.NonVisualPictureProperties(
+                                new PIC.NonVisualDrawingProperties { Id = 56U, Name = "TopBottomFig" },
+                                new PIC.NonVisualPictureDrawingProperties()),
+                            new PIC.BlipFill(new A.Blip(), new A.Stretch(new A.FillRectangle())),
+                            new PIC.ShapeProperties(
+                                new A.Transform2D(new A.Offset { X = 0L, Y = 0L }, new A.Extents { Cx = 300 * 12700L, Cy = 180 * 12700L }),
+                                new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle })))
+                    { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" }))
+            {
+                DistanceFromTop = 0U,
+                DistanceFromBottom = 0U,
+                DistanceFromLeft = 0U,
+                DistanceFromRight = 0U,
+                SimplePos = false,
+                RelativeHeight = 251658240U,
+                BehindDoc = false,
+                Locked = false,
+                LayoutInCell = true,
+                AllowOverlap = false
+            };
+            body.AppendChild(new Paragraph(new ParagraphProperties(new ParagraphStyleId { Val = "Normal" }), new Run(new Drawing(anchor))));
+
+            body.AppendChild(new SectionProperties(
+                new FooterReference { Type = HeaderFooterValues.Default, Id = footerRefId },
+                new PageSize { Width = 11906U, Height = 16838U },
+                new PageMargin { Top = 1985, Bottom = 1701, Left = 1701U, Right = 1701U, Footer = 992U }));
+
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        Assert.Equal(2, res.Diagnostics.Count(d => d.RuleId == "FIG-06"));
+
+        var cleanOut = Path.Combine(_tempDir, "footer_overflow_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var metrics = OpenXmlHelpers.ResolveSectionPageMetrics(outDoc.MainDocumentPart);
+        var outBody = outDoc.MainDocumentPart!.Document!.Body!;
+
+        // Both figures are now inline grouped drawings fitting strictly within MaxBodyHeightEmu
+        Assert.Empty(outBody.Descendants<DW.Anchor>());
+        var inlines = outBody.Descendants<DW.Inline>().ToList();
+        Assert.Equal(2, inlines.Count);
+        Assert.All(inlines, inl => Assert.True(inl.Extent!.Cy!.Value <= metrics.MaxBodyHeightEmu,
+            $"Expected Cy <= {metrics.MaxBodyHeightEmu}, actual {inl.Extent.Cy.Value}"));
     }
 }

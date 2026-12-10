@@ -1,9 +1,13 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Wordprocessing;
 using DocxLinter.Core.Models;
 using A = DocumentFormat.OpenXml.Drawing;
 using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
 using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
+using Vml = DocumentFormat.OpenXml.Vml;
+using VmlWord = DocumentFormat.OpenXml.Vml.Wordprocessing;
 using WPG = DocumentFormat.OpenXml.Office2010.Word.DrawingGroup;
 using WPS = DocumentFormat.OpenXml.Office2010.Word.DrawingShape;
 
@@ -115,7 +119,8 @@ public static class FigureGroupBuilder
         Paragraph captionPara,
         FiguresRuleConfig cfg,
         ref uint nextDrawingId,
-        ref ushort nextTextBoxId)
+        ref ushort nextTextBoxId,
+        SectionPageMetrics? pageMetrics = null)
     {
         var target = FindTargetDrawingContainer(figPara);
         if (target is null) return false;
@@ -136,18 +141,23 @@ public static class FigureGroupBuilder
             if (graphic is null || graphicData is null) return false;
         }
 
-        // Compute group & caption geometry
+        // Compute group & caption geometry (clamp picture size proportionally if it exceeds page body height/width)
+        var metrics = pageMetrics ?? SectionPageMetrics.DefaultA4();
         const long emuPerPt = 12700L;
         long minCapWidthEmu = 220L * emuPerPt;
-        long maxCapWidthEmu = 420L * emuPerPt;
-        long groupCx = Math.Max(picCx, Math.Min(maxCapWidthEmu, minCapWidthEmu));
-        long picOffsetX = (groupCx - picCx) / 2;
+        long maxCapWidthEmu = Math.Min(420L * emuPerPt, metrics.MaxBodyWidthEmu);
+        long preliminaryGroupCx = Math.Max(Math.Min(picCx, metrics.MaxBodyWidthEmu), Math.Min(maxCapWidthEmu, minCapWidthEmu));
         long gapEmu = 4L * emuPerPt;
 
         string capPlain = OpenXmlHelpers.GetParagraphPlainText(captionPara).Trim();
-        int charsPerLine = Math.Max(12, (int)(OpenXmlHelpers.EmuToPoints(groupCx) / 10.5));
+        int charsPerLine = Math.Max(12, (int)(OpenXmlHelpers.EmuToPoints(preliminaryGroupCx) / 10.5));
         int lines = Math.Max(1, (int)Math.Ceiling(Math.Max(1, capPlain.Length) / (double)charsPerLine));
         long capCy = (lines * 18L + 6L) * emuPerPt;
+
+        ClampDimensionsToPageBody(ref picCx, ref picCy, gapEmu + capCy, metrics);
+
+        long groupCx = Math.Max(picCx, Math.Min(maxCapWidthEmu, minCapWidthEmu));
+        long picOffsetX = (groupCx - picCx) / 2;
         long groupCy = picCy + gapEmu + capCy;
 
         bool captionAbove = cfg.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase);
@@ -320,6 +330,18 @@ public static class FigureGroupBuilder
                 inline.DocProperties.Id = outerId;
                 inline.DocProperties.Name = $"FigureGroup {outerId}";
             }
+
+            if (string.IsNullOrWhiteSpace(OpenXmlHelpers.GetParagraphPlainText(figPara)))
+            {
+                var pPr = figPara.ParagraphProperties ?? figPara.PrependChild(new ParagraphProperties());
+                pPr.Indentation = new Indentation { Left = "0", LeftChars = 0, FirstLine = "0", FirstLineChars = 0 };
+                pPr.SpacingBetweenLines ??= new SpacingBetweenLines();
+                if (pPr.SpacingBetweenLines.LineRule?.Value == LineSpacingRuleValues.Exact)
+                {
+                    pPr.SpacingBetweenLines.Line = "240";
+                    pPr.SpacingBetweenLines.LineRule = LineSpacingRuleValues.Auto;
+                }
+            }
         }
         else if (anchor is not null)
         {
@@ -331,12 +353,409 @@ public static class FigureGroupBuilder
                 dp.Id = outerId;
                 dp.Name = $"FigureGroup {outerId}";
             }
+            ClampAnchorVerticalPositionToBody(anchor, groupCy, metrics);
         }
 
         var newGd = new A.GraphicData(wgp) { Uri = WpgNamespace };
         graphicData.InsertBeforeSelf(newGd);
         graphicData.Remove();
 
+        return true;
+    }
+
+    public static bool NormalizeFigureOverlapAndFooterSafety(
+        Paragraph p,
+        SectionPageMetrics metrics,
+        FiguresRuleConfig cfg,
+        ref uint nextDrawingId,
+        out Paragraph effectiveFigurePara)
+    {
+        effectiveFigurePara = p;
+        bool changed = false;
+
+        var prot = OpenXmlHelpers.AnalyzeProtection(p);
+        if (!prot.HasDrawing || prot.IsFullPageBackgroundDrawing)
+            return false;
+
+        long captionReserveEmu = cfg.GroupFigureWithCaption && cfg.AutoFixGroupFigureWithCaption
+            ? OpenXmlHelpers.PointsToEmu(30.0)
+            : 0L;
+        bool hasBodyText = !string.IsNullOrWhiteSpace(OpenXmlHelpers.GetParagraphPlainText(p));
+        bool convertSingleAnchorToInline = prot.FloatingAnchorCount == 1 &&
+                                           (prot.HasFrontNoWrapDrawing ||
+                                            prot.HasBehindDocDrawing ||
+                                            prot.HasTopBottomWrapDrawing ||
+                                            (prot.HasSideWrapFloatingDrawing && prot.MaxImageWidthPt >= metrics.MaxBodyWidthPt * 0.72));
+
+        // 1. Handle DrawingML <w:drawing> elements
+        foreach (var d in p.Descendants<Drawing>().ToList())
+        {
+            if (d.Ancestors<AlternateContentFallback>().Any()) continue;
+            if (d.Ancestors<Paragraph>().FirstOrDefault() != p) continue;
+
+            if (d.GetFirstChild<DW.Inline>() is { } inline)
+            {
+                if (ClampInlineOrAnchorExtent(inline.Extent, inline.GetFirstChild<A.Graphic>(), captionReserveEmu, metrics))
+                    changed = true;
+
+                if (hasBodyText && inline.Extent?.Cy?.Value is long cy && cy > OpenXmlHelpers.PointsToEmu(30))
+                {
+                    // Ensure exact line spacing on inline-drawing paragraphs doesn't clip/overlap text
+                    var pPr = p.ParagraphProperties ?? p.PrependChild(new ParagraphProperties());
+                    if (pPr.SpacingBetweenLines?.LineRule?.Value == LineSpacingRuleValues.Exact)
+                    {
+                        pPr.SpacingBetweenLines.Line = "240";
+                        pPr.SpacingBetweenLines.LineRule = LineSpacingRuleValues.Auto;
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+
+            if (d.GetFirstChild<DW.Anchor>() is not { } anchor) continue;
+
+            if (convertSingleAnchorToInline)
+            {
+                long originalOffsetEmu = 0;
+                if (anchor.VerticalPosition?.PositionOffset?.Text is { } offTxt &&
+                    long.TryParse(offTxt.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedOff))
+                {
+                    originalOffsetEmu = parsedOff;
+                }
+
+                var graphic = anchor.GetFirstChild<A.Graphic>();
+                if (graphic is null) continue;
+
+                long cx = anchor.Extent?.Cx?.Value ?? OpenXmlHelpers.PointsToEmu(200);
+                long cy = anchor.Extent?.Cy?.Value ?? OpenXmlHelpers.PointsToEmu(150);
+                ClampDimensionsToPageBody(ref cx, ref cy, captionReserveEmu, metrics);
+                ScaleGraphicContentsToFit(graphic, cx, cy);
+
+                var newInline = new DW.Inline(
+                    new DW.Extent { Cx = cx, Cy = cy },
+                    new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
+                    new DW.DocProperties { Id = nextDrawingId++, Name = anchor.GetFirstChild<DW.DocProperties>()?.Name?.Value ?? $"Figure {nextDrawingId}" },
+                    new DW.NonVisualGraphicFrameDrawingProperties(new A.GraphicFrameLocks { NoChangeAspect = true }),
+                    (A.Graphic)graphic.CloneNode(true))
+                {
+                    DistanceFromTop = 0U,
+                    DistanceFromBottom = 0U,
+                    DistanceFromLeft = 0U,
+                    DistanceFromRight = 0U
+                };
+
+                var newDrawing = new Drawing(newInline);
+                if (d.Parent is AlternateContentChoice choice && choice.Parent is AlternateContent ac)
+                {
+                    ac.InsertBeforeSelf(newDrawing);
+                    ac.Remove();
+                }
+                else
+                {
+                    d.InsertBeforeSelf(newDrawing);
+                    d.Remove();
+                }
+
+                if (hasBodyText && newDrawing.Parent is Run hostRun)
+                {
+                    var extractedRun = new Run((Drawing)newDrawing.CloneNode(true));
+                    hostRun.Remove();
+                    var newFigPara = new Paragraph(
+                        new ParagraphProperties
+                        {
+                            ParagraphStyleId = new ParagraphStyleId { Val = "Normal" },
+                            SpacingBetweenLines = new SpacingBetweenLines { Line = "240", LineRule = LineSpacingRuleValues.Auto },
+                            Indentation = new Indentation { Left = "0", LeftChars = 0, FirstLine = "0", FirstLineChars = 0 },
+                            Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) }
+                        },
+                        extractedRun);
+
+                    if (originalOffsetEmu > 0)
+                        p.InsertAfterSelf(newFigPara);
+                    else
+                        p.InsertBeforeSelf(newFigPara);
+
+                    effectiveFigurePara = newFigPara;
+                }
+                else
+                {
+                    var pPr = p.ParagraphProperties ?? p.PrependChild(new ParagraphProperties());
+                    if (pPr.SpacingBetweenLines?.LineRule?.Value == LineSpacingRuleValues.Exact)
+                    {
+                        pPr.SpacingBetweenLines.Line = "240";
+                        pPr.SpacingBetweenLines.LineRule = LineSpacingRuleValues.Auto;
+                    }
+                    pPr.Indentation = new Indentation { Left = "0", LeftChars = 0, FirstLine = "0", FirstLineChars = 0 };
+                    pPr.Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) };
+                }
+                changed = true;
+            }
+            else
+            {
+                // Multi-anchor collage or narrow side-wrapped figure: keep floating but convert wrapNone -> wrapTopBottom and clamp to footer
+                var wrapNone = anchor.GetFirstChild<DW.WrapNone>();
+                if (wrapNone is not null)
+                {
+                    wrapNone.InsertBeforeSelf(new DW.WrapTopBottom());
+                    wrapNone.Remove();
+                    changed = true;
+                }
+                if (anchor.BehindDoc?.Value == true)
+                {
+                    anchor.BehindDoc = false;
+                    changed = true;
+                }
+                if (anchor.AllowOverlap?.Value != false)
+                {
+                    anchor.AllowOverlap = false;
+                    changed = true;
+                }
+                if (ClampInlineOrAnchorExtent(anchor.Extent, anchor.GetFirstChild<A.Graphic>(), captionReserveEmu, metrics))
+                    changed = true;
+
+                long finalCy = anchor.Extent?.Cy?.Value ?? OpenXmlHelpers.PointsToEmu(150);
+                if (ClampAnchorVerticalPositionToBody(anchor, finalCy, metrics))
+                    changed = true;
+            }
+        }
+
+        // 2. Handle Legacy VML <w:pict> elements
+        foreach (var pict in p.Descendants<Picture>().ToList())
+        {
+            if (pict.Ancestors<AlternateContentFallback>().Any()) continue;
+            if (pict.Ancestors<Paragraph>().FirstOrDefault() != p) continue;
+
+            bool convertedThisPict = false;
+            foreach (var vmlEl in pict.ChildElements.Where(c => c is Vml.Shape or Vml.Group).ToList())
+            {
+                string style = vmlEl switch
+                {
+                    Vml.Shape s => s.Style?.Value ?? "",
+                    Vml.Group g => g.Style?.Value ?? "",
+                    _ => ""
+                };
+                if (!style.Contains("position:absolute", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (convertSingleAnchorToInline)
+                {
+                    string cleanedStyle = StripAbsolutePositionFromCss(style, metrics);
+                    if (vmlEl is Vml.Shape vs) vs.Style = cleanedStyle;
+                    else if (vmlEl is Vml.Group vg) vg.Style = cleanedStyle;
+
+                    foreach (var w in vmlEl.ChildElements.Where(c => c.LocalName == "wrap").ToList())
+                        w.Remove();
+
+                    convertedThisPict = true;
+                    changed = true;
+                }
+                else
+                {
+                    if (Regex.IsMatch(style, @"z-index\s*:\s*-[0-9]+", RegexOptions.IgnoreCase))
+                    {
+                        string updatedStyle = Regex.Replace(style, @"z-index\s*:\s*-[0-9]+", "z-index:1", RegexOptions.IgnoreCase);
+                        if (vmlEl is Vml.Shape vs) vs.Style = updatedStyle;
+                        else if (vmlEl is Vml.Group vg) vg.Style = updatedStyle;
+                        changed = true;
+                    }
+
+                    var wrapEl = vmlEl.ChildElements.FirstOrDefault(c => c.LocalName == "wrap");
+                    if (wrapEl is null)
+                    {
+                        vmlEl.AppendChild(new VmlWord.TextWrap { Type = VmlWord.WrapValues.TopAndBottom });
+                        changed = true;
+                    }
+                    else if (wrapEl is VmlWord.TextWrap tw && tw.Type?.Value == VmlWord.WrapValues.None)
+                    {
+                        tw.Type = VmlWord.WrapValues.TopAndBottom;
+                        changed = true;
+                    }
+                }
+            }
+
+            if (convertedThisPict && hasBodyText && pict.Parent is Run pictRun)
+            {
+                var extractedRun = new Run((Picture)pict.CloneNode(true));
+                pictRun.Remove();
+                var newFigPara = new Paragraph(
+                    new ParagraphProperties
+                    {
+                        ParagraphStyleId = new ParagraphStyleId { Val = "Normal" },
+                        SpacingBetweenLines = new SpacingBetweenLines { Line = "240", LineRule = LineSpacingRuleValues.Auto },
+                        Indentation = new Indentation { Left = "0", LeftChars = 0, FirstLine = "0", FirstLineChars = 0 },
+                        Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) }
+                    },
+                    extractedRun);
+                p.InsertBeforeSelf(newFigPara);
+                effectiveFigurePara = newFigPara;
+            }
+        }
+
+        return changed;
+    }
+
+    public static void ClampDimensionsToPageBody(ref long cx, ref long cy, long extraHeightEmu, SectionPageMetrics metrics)
+    {
+        if (cx <= 0 || cy <= 0) return;
+        long maxAllowedCy = Math.Max(OpenXmlHelpers.PointsToEmu(60.0), metrics.MaxBodyHeightEmu - extraHeightEmu);
+        long maxAllowedCx = Math.Max(OpenXmlHelpers.PointsToEmu(60.0), metrics.MaxBodyWidthEmu);
+
+        double scaleW = cx > maxAllowedCx ? maxAllowedCx / (double)cx : 1.0;
+        double scaleH = cy > maxAllowedCy ? maxAllowedCy / (double)cy : 1.0;
+        double scale = Math.Min(scaleW, scaleH);
+        if (scale < 0.999)
+        {
+            cx = (long)Math.Floor(cx * scale);
+            cy = (long)Math.Floor(cy * scale);
+        }
+    }
+
+    private static bool ClampInlineOrAnchorExtent(DW.Extent? extent, A.Graphic? graphic, long extraHeightEmu, SectionPageMetrics metrics)
+    {
+        if (extent?.Cx?.Value is not long cx || extent.Cy?.Value is not long cy || cx <= 0 || cy <= 0)
+            return false;
+
+        long origCx = cx, origCy = cy;
+        ClampDimensionsToPageBody(ref cx, ref cy, extraHeightEmu, metrics);
+        if (cx == origCx && cy == origCy) return false;
+
+        extent.Cx = cx;
+        extent.Cy = cy;
+        if (graphic is not null)
+            ScaleGraphicContentsToFit(graphic, cx, cy);
+        return true;
+    }
+
+    private static void ScaleGraphicContentsToFit(A.Graphic graphic, long targetCx, long targetCy)
+    {
+        var gd = graphic.GetFirstChild<A.GraphicData>();
+        if (gd is null) return;
+
+        if (gd.GetFirstChild<PIC.Picture>() is { } pic && pic.ShapeProperties?.Transform2D?.Extents is { } picExt)
+        {
+            picExt.Cx = targetCx;
+            picExt.Cy = targetCy;
+        }
+        else if (gd.GetFirstChild<WPS.WordprocessingShape>() is { } wps && wps.GetFirstChild<WPS.ShapeProperties>()?.GetFirstChild<A.Transform2D>()?.Extents is { } sExt)
+        {
+            sExt.Cx = targetCx;
+            sExt.Cy = targetCy;
+        }
+        else if (gd.GetFirstChild<WPG.WordprocessingGroup>() is { } wgp && wgp.GroupShapeProperties?.TransformGroup?.Extents is { } gExt)
+        {
+            gExt.Cx = targetCx;
+            gExt.Cy = targetCy;
+        }
+    }
+
+    private static bool ClampAnchorVerticalPositionToBody(DW.Anchor anchor, long cyEmu, SectionPageMetrics metrics)
+    {
+        var vPos = anchor.VerticalPosition;
+        if (vPos is null) return false;
+
+        bool changed = false;
+        var rel = vPos.RelativeFrom?.Value;
+        if (rel == DW.VerticalRelativePositionValues.Line)
+        {
+            vPos.RelativeFrom = DW.VerticalRelativePositionValues.Paragraph;
+            rel = DW.VerticalRelativePositionValues.Paragraph;
+            changed = true;
+        }
+
+        if (vPos.PositionOffset?.Text is not { } offText ||
+            !long.TryParse(offText.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long offsetEmu))
+        {
+            return changed;
+        }
+
+        if (rel == DW.VerticalRelativePositionValues.Page)
+        {
+            long maxBottom = metrics.PageHeightEmu - metrics.EffectiveBottomReserveEmu;
+            long maxOffset = Math.Max(metrics.TopMarginEmu, maxBottom - cyEmu);
+            if (offsetEmu > maxOffset)
+            {
+                vPos.PositionOffset.Text = maxOffset.ToString(CultureInfo.InvariantCulture);
+                changed = true;
+            }
+        }
+        else if (rel == DW.VerticalRelativePositionValues.Margin ||
+                 rel == DW.VerticalRelativePositionValues.TopMargin)
+        {
+            long maxOffset = Math.Max(0L, metrics.MaxBodyHeightEmu - cyEmu);
+            if (offsetEmu > maxOffset)
+            {
+                vPos.PositionOffset.Text = maxOffset.ToString(CultureInfo.InvariantCulture);
+                changed = true;
+            }
+        }
+        else if (rel == DW.VerticalRelativePositionValues.Paragraph && offsetEmu > 0)
+        {
+            vPos.PositionOffset.Text = "0";
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private static string StripAbsolutePositionFromCss(string style, SectionPageMetrics metrics)
+    {
+        var parts = style.Split(';', StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>();
+        double wPt = 0, hPt = 0;
+
+        foreach (var part in parts)
+        {
+            int colon = part.IndexOf(':');
+            if (colon <= 0) continue;
+            string key = part[..colon].Trim().ToLowerInvariant();
+            string val = part[(colon + 1)..].Trim();
+
+            if (key is "position" or "margin-left" or "margin-top" or "left" or "top" or "z-index" ||
+                key.StartsWith("mso-position", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (key == "width" && TryParsePt(val, out double w)) wPt = w;
+            if (key == "height" && TryParsePt(val, out double h)) hPt = h;
+            kept.Add($"{key}:{val}");
+        }
+
+        if (wPt > 0 && hPt > 0)
+        {
+            long cx = OpenXmlHelpers.PointsToEmu(wPt);
+            long cy = OpenXmlHelpers.PointsToEmu(hPt);
+            long origCx = cx, origCy = cy;
+            ClampDimensionsToPageBody(ref cx, ref cy, 0L, metrics);
+            if (cx != origCx || cy != origCy)
+            {
+                for (int i = 0; i < kept.Count; i++)
+                {
+                    if (kept[i].StartsWith("width:", StringComparison.Ordinal))
+                        kept[i] = string.Create(CultureInfo.InvariantCulture, $"width:{OpenXmlHelpers.EmuToPoints(cx):0.##}pt");
+                    else if (kept[i].StartsWith("height:", StringComparison.Ordinal))
+                        kept[i] = string.Create(CultureInfo.InvariantCulture, $"height:{OpenXmlHelpers.EmuToPoints(cy):0.##}pt");
+                }
+            }
+        }
+
+        return string.Join(";", kept);
+    }
+
+    private static bool TryParsePt(string val, out double pt)
+    {
+        pt = 0;
+        var m = Regex.Match(val, @"^([0-9.]+)\s*(pt|in|cm|mm|px)?$", RegexOptions.IgnoreCase);
+        if (!m.Success || !double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double v))
+            return false;
+        pt = m.Groups[2].Value.ToLowerInvariant() switch
+        {
+            "in" => v * 72.0,
+            "cm" => v * 28.3465,
+            "mm" => v * 2.83465,
+            "px" => v * 0.75,
+            _ => v
+        };
         return true;
     }
 
