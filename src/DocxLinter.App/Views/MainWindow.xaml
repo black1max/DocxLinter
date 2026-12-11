@@ -49,6 +49,7 @@
                 <Separator />
                 <MenuItem Header="整形・レポート出力を実行(_S)" InputGestureText="Ctrl+S" Command="{Binding ExecuteOutputCommand}" />
                 <MenuItem Header="直近の出力先フォルダーを開く(_L)" Command="{Binding OpenLastOutputFolderCommand}" />
+                <MenuItem Header="直近の監査ログを開く(_G)" Command="{Binding OpenLastAuditLogCommand}" />
                 <Separator />
                 <MenuItem Header="現在のファイルを閉じる(_C)" InputGestureText="Ctrl+W" Command="{Binding CloseSelectedFileCommand}" />
                 <MenuItem Header="すべてのファイルを閉じる(_A)" InputGestureText="Ctrl+Shift+W" Command="{Binding CloseAllFilesCommand}" />

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
 using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
 using DocxLinter.Core.Models;
 using A = DocumentFormat.OpenXml.Drawing;
@@ -19,7 +20,7 @@ public static class FigureGroupBuilder
     private const string WpsNamespace = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
     private const string McNamespace = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
-    public static bool TryFindGroupedCaptionParagraph(Paragraph figPara, out Paragraph? groupedCaptionPara)
+    public static bool TryFindGroupedCaptionParagraph(Paragraph figPara, out Paragraph? groupedCaptionPara, string? captionStyleId = null)
     {
         groupedCaptionPara = null;
         foreach (var d in figPara.Descendants<Drawing>())
@@ -27,19 +28,58 @@ public static class FigureGroupBuilder
             if (d.Ancestors<AlternateContentFallback>().Any()) continue;
             if (d.Ancestors<Paragraph>().FirstOrDefault() != figPara) continue;
 
-            var wgp = d.Descendants<WPG.WordprocessingGroup>().FirstOrDefault();
-            if (wgp is null) continue;
+            if (TryFindGroupedCaptionOnElement(d, captionStyleId, out groupedCaptionPara))
+                return true;
+        }
+        return false;
+    }
 
-            bool hasVisualFigure = wgp.Descendants<PIC.Picture>().Any() ||
-                                   wgp.Elements<WPG.GroupShape>().Any() ||
-                                   wgp.Elements<WPS.WordprocessingShape>().Any(s => s.GetFirstChild<WPS.TextBoxInfo2>() is null);
-            if (!hasVisualFigure) continue;
+    public static bool TryFindGroupedCaptionOnElement(OpenXmlElement figureEl, string? captionStyleId, out Paragraph? groupedCaptionPara)
+    {
+        groupedCaptionPara = null;
+        if (figureEl is not Drawing d)
+            return false;
 
-            var capPara = wgp.Elements<WPS.WordprocessingShape>()
-                .Select(s => s.GetFirstChild<WPS.TextBoxInfo2>()?.GetFirstChild<TextBoxContent>()?.GetFirstChild<Paragraph>())
-                .FirstOrDefault(p => p is not null);
+        var wgp = d.Descendants<WPG.WordprocessingGroup>().FirstOrDefault();
+        if (wgp is null) return false;
 
-            if (capPara is not null)
+        bool hasVisualFigure = wgp.Descendants<PIC.Picture>().Any() ||
+                               wgp.Elements<WPG.GroupShape>().Any() ||
+                               wgp.Elements<WPG.GraphicFrame>().Any() ||
+                               wgp.Elements<WPS.WordprocessingShape>().Any(s => s.GetFirstChild<WPS.TextBoxInfo2>() is null);
+        if (!hasVisualFigure) return false;
+
+        foreach (var s in wgp.Elements<WPS.WordprocessingShape>())
+        {
+            var capPara = s.GetFirstChild<WPS.TextBoxInfo2>()?.GetFirstChild<TextBoxContent>()?.GetFirstChild<Paragraph>();
+            if (capPara is null) continue;
+
+            bool isNamedCaptionBox = s.NonVisualDrawingProperties?.Name?.Value?
+                .StartsWith("CaptionTextBox", StringComparison.OrdinalIgnoreCase) == true;
+            if (isNamedCaptionBox)
+            {
+                groupedCaptionPara = capPara;
+                return true;
+            }
+
+            if (FieldBuilder.ParseFields(capPara).Any(f => f.FieldType == ParsedFieldType.Seq))
+            {
+                groupedCaptionPara = capPara;
+                return true;
+            }
+
+            var sid = capPara.ParagraphProperties?.ParagraphStyleId?.Val?.Value;
+            if (!string.IsNullOrEmpty(sid) &&
+                (sid.Equals("Caption", StringComparison.OrdinalIgnoreCase) ||
+                 sid.Equals("図表番号", StringComparison.OrdinalIgnoreCase) ||
+                 (!string.IsNullOrEmpty(captionStyleId) && sid.Equals(captionStyleId, StringComparison.OrdinalIgnoreCase))))
+            {
+                groupedCaptionPara = capPara;
+                return true;
+            }
+
+            var plain = OpenXmlHelpers.GetParagraphPlainText(capPara).Trim();
+            if (CaptionAndCrossRefResolver.IsLikelyManualFigureCaptionText(plain, out _))
             {
                 groupedCaptionPara = capPara;
                 return true;
@@ -50,10 +90,37 @@ public static class FigureGroupBuilder
 
     public static bool CanGroupFigureDrawing(Paragraph figPara)
     {
+        if (figPara.Ancestors<TextBoxContent>().Any())
+            return false;
+
         if (TryFindGroupedCaptionParagraph(figPara, out _))
             return false;
 
-        return FindTargetDrawingContainer(figPara) is not null;
+        if (FindTargetDrawingContainer(figPara) is not null)
+            return true;
+
+        return figPara.Descendants<Picture>()
+            .Any(p => !p.Ancestors<AlternateContentFallback>().Any() &&
+                      !p.Ancestors<EmbeddedObject>().Any() &&
+                      p.Ancestors<Paragraph>().FirstOrDefault() == figPara &&
+                      CanUpgradeSimpleVmlPicture(figPara, p));
+    }
+
+    public static bool CanGroupFigureElement(Paragraph figPara, OpenXmlElement figureEl)
+    {
+        if (figPara.Ancestors<TextBoxContent>().Any())
+            return false;
+
+        if (TryFindGroupedCaptionOnElement(figureEl, null, out _))
+            return false;
+
+        if (figureEl is Drawing d)
+            return ExtractDrawingContainer(d, 0, 0) is not null;
+
+        if (figureEl is Picture pict)
+            return CanUpgradeSimpleVmlPicture(figPara, pict);
+
+        return false;
     }
 
     public static void EnsureWordDrawingGroupNamespaces(Document? document)
@@ -122,7 +189,24 @@ public static class FigureGroupBuilder
         ref ushort nextTextBoxId,
         SectionPageMetrics? pageMetrics = null)
     {
-        var target = FindTargetDrawingContainer(figPara);
+        if (figPara.Ancestors<TextBoxContent>().Any())
+            return false;
+
+        var metrics = pageMetrics ?? SectionPageMetrics.DefaultA4();
+        var target = FindTargetDrawingContainer(figPara, cfg.MinImageWidthPt, cfg.MinImageHeightPt);
+        if (target is null)
+        {
+            var pict = figPara.Descendants<Picture>()
+                .FirstOrDefault(p => !p.Ancestors<AlternateContentFallback>().Any() &&
+                                     !p.Ancestors<EmbeddedObject>().Any() &&
+                                     p.Ancestors<Paragraph>().FirstOrDefault() == figPara);
+            if (pict is not null &&
+                TryUpgradeSimpleVmlPictureToInlineDrawing(figPara, pict, metrics, ref nextDrawingId, out var upgraded) &&
+                upgraded is not null)
+            {
+                target = ExtractDrawingContainer(upgraded, 0, 0);
+            }
+        }
         if (target is null) return false;
 
         var (drawing, inline, anchor, graphic, graphicData, picCx, picCy) = target.Value;
@@ -142,7 +226,6 @@ public static class FigureGroupBuilder
         }
 
         // Compute group & caption geometry (clamp picture size proportionally if it exceeds page body height/width)
-        var metrics = pageMetrics ?? SectionPageMetrics.DefaultA4();
         const long emuPerPt = 12700L;
         long minCapWidthEmu = 220L * emuPerPt;
         long maxCapWidthEmu = Math.Min(420L * emuPerPt, metrics.MaxBodyWidthEmu);
@@ -150,9 +233,10 @@ public static class FigureGroupBuilder
         long gapEmu = 4L * emuPerPt;
 
         string capPlain = OpenXmlHelpers.GetParagraphPlainText(captionPara).Trim();
-        int charsPerLine = Math.Max(12, (int)(OpenXmlHelpers.EmuToPoints(preliminaryGroupCx) / 10.5));
-        int lines = Math.Max(1, (int)Math.Ceiling(Math.Max(1, capPlain.Length) / (double)charsPerLine));
-        long capCy = (lines * 18L + 6L) * emuPerPt;
+        double emWidth = capPlain.Sum(ch => ch < 0x80 ? 0.58 : 1.05);
+        double availEm = Math.Max(10.0, (OpenXmlHelpers.EmuToPoints(preliminaryGroupCx) - 8.0) / 10.5);
+        int lines = Math.Max(1, (int)Math.Ceiling(Math.Max(1.0, emWidth) / availEm));
+        long capCy = Math.Max(30L, lines * 20L + 10L) * emuPerPt;
 
         ClampDimensionsToPageBody(ref picCx, ref picCy, gapEmu + capCy, metrics);
 
@@ -164,23 +248,42 @@ public static class FigureGroupBuilder
         long picOffsetY = captionAbove ? (capCy + gapEmu) : 0L;
         long capOffsetY = captionAbove ? 0L : (picCy + gapEmu);
 
-        // Normalize caption paragraph for inside textbox
+        // Normalize caption paragraph for inside fixed-height textbox (explicitly reset spacing so text is never clipped)
         var cleanCapPara = (Paragraph)captionPara.CloneNode(true);
         cleanCapPara.ParagraphProperties ??= new ParagraphProperties();
         cleanCapPara.ParagraphProperties.ParagraphPropertiesChange = null;
         cleanCapPara.ParagraphProperties.ParagraphStyleId = new ParagraphStyleId { Val = cfg.CaptionStyleId };
-        cleanCapPara.ParagraphProperties.Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) };
-        cleanCapPara.ParagraphProperties.Indentation = new Indentation { Left = "0", LeftChars = 0, FirstLine = "0", FirstLineChars = 0 };
         cleanCapPara.ParagraphProperties.KeepNext = null;
+        cleanCapPara.ParagraphProperties.KeepLines = null;
+        cleanCapPara.ParagraphProperties.PageBreakBefore = null;
+        cleanCapPara.ParagraphProperties.SpacingBetweenLines = new SpacingBetweenLines
+        {
+            Before = "0",
+            After = "0",
+            Line = "240",
+            LineRule = LineSpacingRuleValues.Auto
+        };
+        cleanCapPara.ParagraphProperties.Indentation = new Indentation
+        {
+            Left = "0",
+            LeftChars = 0,
+            Right = "0",
+            RightChars = 0,
+            FirstLine = "0",
+            FirstLineChars = 0
+        };
+        cleanCapPara.ParagraphProperties.Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) };
         if (cleanCapPara.ParagraphProperties.ParagraphMarkRunProperties is { } pmr)
         {
             pmr.Deleted = null;
             pmr.Inserted = null;
         }
 
-        // Build WordprocessingGroup (<wpg:wgp>)
+        // Build WordprocessingGroup (<wpg:wgp>) with <wpg:cNvPr> matching Word Desktop native serialization
+        uint wgpId = nextDrawingId++;
         var wgp = new WPG.WordprocessingGroup
         {
+            NonVisualDrawingProperties = new WPG.NonVisualDrawingProperties { Id = wgpId, Name = $"FigureGroup {wgpId}" },
             NonVisualGroupDrawingShapeProperties = new WPG.NonVisualGroupDrawingShapeProperties(),
             GroupShapeProperties = new WPG.GroupShapeProperties
             {
@@ -194,35 +297,27 @@ public static class FigureGroupBuilder
             }
         };
 
-        // Child 1: Visual figure (Picture, WordprocessingShape, or nested WordprocessingGroup)
+        // Child 1: Visual figure (Picture directly in wpg:wgp, WordprocessingShape, or nested WordprocessingGroup)
         if (graphicData.GetFirstChild<PIC.Picture>() is { } pic)
         {
             var clonedPic = (PIC.Picture)pic.CloneNode(true);
             var picNvPr = clonedPic.NonVisualPictureProperties?.NonVisualDrawingProperties;
             if (picNvPr is not null)
                 picNvPr.Id = nextDrawingId++;
-            if (clonedPic.ShapeProperties?.Transform2D is { } picXfrm)
-            {
-                picXfrm.Offset = new A.Offset { X = 0L, Y = 0L };
-                picXfrm.Extents = new A.Extents { Cx = picCx, Cy = picCy };
-            }
 
-            uint frameId = nextDrawingId++;
-            var gf = new WPG.GraphicFrame
+            clonedPic.ShapeProperties ??= new PIC.ShapeProperties();
+            var picXfrm = clonedPic.ShapeProperties.Transform2D;
+            if (picXfrm is null)
             {
-                NonVisualDrawingProperties = new WPG.NonVisualDrawingProperties { Id = frameId, Name = $"PictureFrame {frameId}" },
-                NonVisualGraphicFrameProperties = new WPG.NonVisualGraphicFrameProperties(),
-                Transform2D = new WPG.Transform2D
-                {
-                    Offset = new A.Offset { X = picOffsetX, Y = picOffsetY },
-                    Extents = new A.Extents { Cx = picCx, Cy = picCy }
-                },
-                Graphic = new A.Graphic(new A.GraphicData(clonedPic)
-                {
-                    Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture"
-                })
-            };
-            wgp.AppendChild(gf);
+                picXfrm = new A.Transform2D();
+                clonedPic.ShapeProperties.PrependChild(picXfrm);
+            }
+            picXfrm.Offset = new A.Offset { X = picOffsetX, Y = picOffsetY };
+            picXfrm.Extents = new A.Extents { Cx = picCx, Cy = picCy };
+            if (clonedPic.ShapeProperties.GetFirstChild<A.PresetGeometry>() is null)
+                clonedPic.ShapeProperties.AppendChild(new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle });
+
+            wgp.AppendChild(clonedPic);
         }
         else if (graphicData.GetFirstChild<WPS.WordprocessingShape>() is { } existingShape)
         {
@@ -309,10 +404,12 @@ public static class FigureGroupBuilder
         var bodyPr = new WPS.TextBodyProperties
         {
             LeftInset = 0,
-            TopInset = 25400,
+            TopInset = 12700,
             RightInset = 0,
-            BottomInset = 0,
-            Wrap = A.TextWrappingValues.Square
+            BottomInset = 12700,
+            Wrap = A.TextWrappingValues.Square,
+            VerticalOverflow = A.TextVerticalOverflowValues.Overflow,
+            Anchor = A.TextAnchoringTypeValues.Top
         };
         bodyPr.AppendChild(new A.ShapeAutoFit());
         capShape.AppendChild(bodyPr);
@@ -334,6 +431,7 @@ public static class FigureGroupBuilder
             if (string.IsNullOrWhiteSpace(OpenXmlHelpers.GetParagraphPlainText(figPara)))
             {
                 var pPr = figPara.ParagraphProperties ?? figPara.PrependChild(new ParagraphProperties());
+                pPr.KeepLines = new KeepLines();
                 pPr.Indentation = new Indentation { Left = "0", LeftChars = 0, FirstLine = "0", FirstLineChars = 0 };
                 pPr.SpacingBetweenLines ??= new SpacingBetweenLines();
                 if (pPr.SpacingBetweenLines.LineRule?.Value == LineSpacingRuleValues.Exact)
@@ -782,34 +880,141 @@ public static class FigureGroupBuilder
     }
 
     private static (Drawing Drawing, DW.Inline? Inline, DW.Anchor? Anchor, A.Graphic Graphic, A.GraphicData GraphicData, long Cx, long Cy)?
-        FindTargetDrawingContainer(Paragraph figPara)
+        FindTargetDrawingContainer(Paragraph figPara, double minWidthPt = 50.0, double minHeightPt = 50.0)
     {
         foreach (var d in figPara.Descendants<Drawing>())
         {
             if (d.Ancestors<AlternateContentFallback>().Any()) continue;
             if (d.Ancestors<Paragraph>().FirstOrDefault() != figPara) continue;
 
-            if (d.GetFirstChild<DW.Inline>() is { } inline &&
-                inline.Extent?.Cx?.Value is long icx and > 0 &&
-                inline.Extent?.Cy?.Value is long icy and > 0 &&
-                inline.GetFirstChild<A.Graphic>() is { } ig &&
-                ig.GetFirstChild<A.GraphicData>() is { } igd &&
-                IsSupportedGroupableGraphicData(igd))
-            {
-                return (d, inline, null, ig, igd, icx, icy);
-            }
-
-            if (d.GetFirstChild<DW.Anchor>() is { } anchor &&
-                anchor.Extent?.Cx?.Value is long acx and > 0 &&
-                anchor.Extent?.Cy?.Value is long acy and > 0 &&
-                anchor.GetFirstChild<A.Graphic>() is { } ag &&
-                ag.GetFirstChild<A.GraphicData>() is { } agd &&
-                IsSupportedGroupableGraphicData(agd))
-            {
-                return (d, null, anchor, ag, agd, acx, acy);
-            }
+            if (ExtractDrawingContainer(d, minWidthPt, minHeightPt) is { } match)
+                return match;
         }
         return null;
+    }
+
+    private static (Drawing Drawing, DW.Inline? Inline, DW.Anchor? Anchor, A.Graphic Graphic, A.GraphicData GraphicData, long Cx, long Cy)?
+        ExtractDrawingContainer(Drawing d, double minWidthPt, double minHeightPt)
+    {
+        long minCx = OpenXmlHelpers.PointsToEmu(minWidthPt);
+        long minCy = OpenXmlHelpers.PointsToEmu(minHeightPt);
+
+        if (d.GetFirstChild<DW.Inline>() is { } inline &&
+            inline.Extent?.Cx?.Value is long icx and > 0 &&
+            inline.Extent?.Cy?.Value is long icy and > 0 &&
+            icx >= minCx && icy >= minCy &&
+            inline.GetFirstChild<A.Graphic>() is { } ig &&
+            ig.GetFirstChild<A.GraphicData>() is { } igd &&
+            IsSupportedGroupableGraphicData(igd))
+        {
+            return (d, inline, null, ig, igd, icx, icy);
+        }
+
+        if (d.GetFirstChild<DW.Anchor>() is { } anchor &&
+            anchor.Extent?.Cx?.Value is long acx and > 0 &&
+            anchor.Extent?.Cy?.Value is long acy and > 0 &&
+            acx >= minCx && acy >= minCy &&
+            anchor.GetFirstChild<A.Graphic>() is { } ag &&
+            ag.GetFirstChild<A.GraphicData>() is { } agd &&
+            IsSupportedGroupableGraphicData(agd))
+        {
+            return (d, null, anchor, ag, agd, acx, acy);
+        }
+
+        return null;
+    }
+
+    private static bool CanUpgradeSimpleVmlPicture(Paragraph figPara, Picture pict)
+    {
+        if (pict.Ancestors<EmbeddedObject>().Any()) return false;
+        var shapes = pict.Elements<Vml.Shape>().ToList();
+        if (shapes.Count != 1) return false;
+        var shape = shapes[0];
+        if (shape.Descendants<Vml.TextBox>().Any()) return false;
+        var imgData = shape.GetFirstChild<Vml.ImageData>();
+        var relId = imgData?.RelationshipId?.Value;
+        if (string.IsNullOrEmpty(relId)) return false;
+
+        var part = figPara.Ancestors<Document>().FirstOrDefault()?.MainDocumentPart;
+        if (part is null || !part.TryGetPartById(relId, out _)) return false;
+
+        string style = shape.Style?.Value ?? "";
+        var (wPt, hPt) = ParseVmlStylePt(style);
+        return wPt > 0 && hPt > 0;
+    }
+
+    private static bool TryUpgradeSimpleVmlPictureToInlineDrawing(
+        Paragraph figPara,
+        Picture pict,
+        SectionPageMetrics metrics,
+        ref uint nextDrawingId,
+        out Drawing? upgradedDrawing)
+    {
+        upgradedDrawing = null;
+        if (!CanUpgradeSimpleVmlPicture(figPara, pict)) return false;
+
+        var shape = pict.Elements<Vml.Shape>().First();
+        var relId = shape.GetFirstChild<Vml.ImageData>()!.RelationshipId!.Value!;
+        var (wPt, hPt) = ParseVmlStylePt(shape.Style?.Value ?? "");
+        long cx = OpenXmlHelpers.PointsToEmu(wPt);
+        long cy = OpenXmlHelpers.PointsToEmu(hPt);
+        ClampDimensionsToPageBody(ref cx, ref cy, 0L, metrics);
+
+        uint docPrId = nextDrawingId++;
+        uint picId = nextDrawingId++;
+        var pic = new PIC.Picture(
+            new PIC.NonVisualPictureProperties(
+                new PIC.NonVisualDrawingProperties { Id = picId, Name = $"Picture {picId}" },
+                new PIC.NonVisualPictureDrawingProperties()),
+            new PIC.BlipFill(
+                new A.Blip { Embed = relId },
+                new A.Stretch(new A.FillRectangle())),
+            new PIC.ShapeProperties(
+                new A.Transform2D(
+                    new A.Offset { X = 0L, Y = 0L },
+                    new A.Extents { Cx = cx, Cy = cy }),
+                new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle }));
+
+        var inline = new DW.Inline(
+            new DW.Extent { Cx = cx, Cy = cy },
+            new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
+            new DW.DocProperties { Id = docPrId, Name = $"Figure {docPrId}" },
+            new DW.NonVisualGraphicFrameDrawingProperties(new A.GraphicFrameLocks { NoChangeAspect = true }),
+            new A.Graphic(new A.GraphicData(pic) { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" }))
+        {
+            DistanceFromTop = 0U,
+            DistanceFromBottom = 0U,
+            DistanceFromLeft = 0U,
+            DistanceFromRight = 0U
+        };
+
+        upgradedDrawing = new Drawing(inline);
+        if (pict.Parent is AlternateContentFallback && pict.Parent.Parent is AlternateContent ac)
+        {
+            ac.InsertBeforeSelf(upgradedDrawing);
+            ac.Remove();
+        }
+        else
+        {
+            pict.InsertBeforeSelf(upgradedDrawing);
+            pict.Remove();
+        }
+        return true;
+    }
+
+    private static (double wPt, double hPt) ParseVmlStylePt(string style)
+    {
+        double w = 0, h = 0;
+        foreach (var part in style.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int colon = part.IndexOf(':');
+            if (colon <= 0) continue;
+            string key = part[..colon].Trim().ToLowerInvariant();
+            string val = part[(colon + 1)..].Trim();
+            if (key == "width" && TryParsePt(val, out double pw)) w = pw;
+            else if (key == "height" && TryParsePt(val, out double ph)) h = ph;
+        }
+        return (w, h);
     }
 
     private static bool IsSupportedGroupableGraphicData(A.GraphicData gd) =>

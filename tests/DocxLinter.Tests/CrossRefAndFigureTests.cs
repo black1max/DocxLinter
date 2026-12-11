@@ -8,7 +8,9 @@ using DocxLinter.Core.Services;
 using A = DocumentFormat.OpenXml.Drawing;
 using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
 using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
+using Vml = DocumentFormat.OpenXml.Vml;
 using WPG = DocumentFormat.OpenXml.Office2010.Word.DrawingGroup;
+using WPS = DocumentFormat.OpenXml.Office2010.Word.DrawingShape;
 using Xunit;
 
 namespace DocxLinter.Tests;
@@ -722,5 +724,300 @@ public sealed class CrossRefAndFigureTests : IDisposable
         Assert.Equal(2, inlines.Count);
         Assert.All(inlines, inl => Assert.True(inl.Extent!.Cy!.Value <= metrics.MaxBodyHeightEmu,
             $"Expected Cy <= {metrics.MaxBodyHeightEmu}, actual {inl.Extent.Cy.Value}"));
+    }
+
+    [Fact]
+    public void GroupedPicture_UsesWordNativeDirectPicInWgp_WithCnvPr_ZeroSpacingAndOverflowSafeCaption()
+    {
+        var path = Path.Combine(_tempDir, "native_wgp.docx");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+            var body = main.Document.Body!;
+
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. グループ構造検証"));
+            body.AppendChild(SampleDocumentGenerator.CreateDrawingParagraph(320 * 12700L, 180 * 12700L, "NativePic"));
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        var cleanOut = Path.Combine(_tempDir, "native_wgp_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var wgp = outDoc.MainDocumentPart!.Document!.Body!.Descendants<WPG.WordprocessingGroup>().Single();
+        Assert.NotNull(wgp.NonVisualDrawingProperties);
+        Assert.Single(wgp.Elements<PIC.Picture>());
+        Assert.Empty(wgp.Elements<WPG.GraphicFrame>());
+
+        var capShape = wgp.Elements<WPS.WordprocessingShape>().Single();
+        var bodyPr = capShape.GetFirstChild<WPS.TextBodyProperties>()!;
+        Assert.Equal(A.TextVerticalOverflowValues.Overflow, bodyPr.VerticalOverflow?.Value);
+
+        var capPara = capShape.GetFirstChild<WPS.TextBoxInfo2>()!.GetFirstChild<TextBoxContent>()!.GetFirstChild<Paragraph>()!;
+        var spacing = capPara.ParagraphProperties!.SpacingBetweenLines!;
+        Assert.Equal("0", spacing.Before?.Value);
+        Assert.Equal("0", spacing.After?.Value);
+    }
+
+    [Fact]
+    public void MultipleFiguresInSingleParagraph_AreSplitAndEachReceivesOwnGroupedCaption()
+    {
+        var path = Path.Combine(_tempDir, "multi_fig_para.docx");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+            var body = main.Document.Body!;
+
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. 複数図分割"));
+            var p1 = SampleDocumentGenerator.CreateDrawingParagraph(260 * 12700L, 150 * 12700L, "MultiA");
+            var d2 = SampleDocumentGenerator.CreateDrawingParagraph(260 * 12700L, 150 * 12700L, "MultiB").Descendants<Drawing>().First();
+            p1.AppendChild(new Run(new Break()));
+            p1.AppendChild(new Run((Drawing)d2.CloneNode(true)));
+            body.AppendChild(p1);
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        Assert.Equal(2, res.TotalFigures);
+        Assert.Equal(2, res.Diagnostics.Count(d => d.RuleId == "FIG-01"));
+
+        var cleanOut = Path.Combine(_tempDir, "multi_fig_para_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var groups = outDoc.MainDocumentPart!.Document!.Body!.Descendants<WPG.WordprocessingGroup>().ToList();
+        Assert.Equal(2, groups.Count);
+        var capTexts = groups.Select(g => OpenXmlHelpers.GetParagraphPlainText(
+            g.Descendants<TextBoxContent>().First().GetFirstChild<Paragraph>()!)).ToList();
+        Assert.Contains(capTexts, t => t.Contains("図 1-1"));
+        Assert.Contains(capTexts, t => t.Contains("図 1-2"));
+    }
+
+    [Fact]
+    public void UserGroupedDiagramWithInternalLabels_IsNotMistakenForCaptioned_AndReceivesCaption()
+    {
+        var path = Path.Combine(_tempDir, "diagram_labels.docx");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+            var body = main.Document.Body!;
+
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. ユーザー作成図グループ"));
+
+            var innerWspBox = new WPS.WordprocessingShape(
+                new WPS.NonVisualDrawingProperties { Id = 201U, Name = "ServerBox" },
+                new WPS.NonVisualDrawingShapeProperties { TextBox = true },
+                new WPS.ShapeProperties(
+                    new A.Transform2D(new A.Offset { X = 0L, Y = 0L }, new A.Extents { Cx = 1800000L, Cy = 900000L }),
+                    new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle }),
+                new WPS.TextBoxInfo2(new TextBoxContent(new Paragraph(new Run(new Text("Webサーバー"))))) { Id = 1 },
+                new WPS.TextBodyProperties { Wrap = A.TextWrappingValues.Square });
+
+            var diagramWgp = new WPG.WordprocessingGroup(
+                new WPG.NonVisualDrawingProperties { Id = 200U, Name = "Diagram200" },
+                new WPG.NonVisualGroupDrawingShapeProperties(),
+                new WPG.GroupShapeProperties(
+                    new A.TransformGroup(
+                        new A.Offset { X = 0L, Y = 0L },
+                        new A.Extents { Cx = 2400000L, Cy = 1200000L },
+                        new A.ChildOffset { X = 0L, Y = 0L },
+                        new A.ChildExtents { Cx = 2400000L, Cy = 1200000L })),
+                innerWspBox);
+
+            var inline = new DW.Inline(
+                new DW.Extent { Cx = 2400000L, Cy = 1200000L },
+                new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
+                new DW.DocProperties { Id = 202U, Name = "DiagramDoc" },
+                new DW.NonVisualGraphicFrameDrawingProperties(),
+                new A.Graphic(new A.GraphicData(diagramWgp) { Uri = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" }));
+
+            body.AppendChild(new Paragraph(new Run(new Drawing(inline))));
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        Assert.Single(res.Diagnostics, d => d.RuleId == "FIG-01");
+
+        var cleanOut = Path.Combine(_tempDir, "diagram_labels_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var outerPara = outDoc.MainDocumentPart!.Document!.Body!.Elements<Paragraph>().ElementAt(1);
+        Assert.True(FigureGroupBuilder.TryFindGroupedCaptionParagraph(outerPara, out var capPara));
+        Assert.Contains("図 1-1", OpenXmlHelpers.GetParagraphPlainText(capPara!));
+        Assert.Contains("Webサーバー", string.Join(" ", outerPara.Descendants<Text>().Select(t => t.Text)));
+    }
+
+    [Fact]
+    public void BodySentenceStartingWithFigureNumber_IsNotMistakenForCaption_FigureGetsCaption()
+    {
+        var path = Path.Combine(_tempDir, "body_fig_sentence.docx");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+            var body = main.Document.Body!;
+
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. 本文誤認防止"));
+            body.AppendChild(SampleDocumentGenerator.CreateDrawingParagraph(260 * 12700L, 140 * 12700L, "NoCapFig"));
+            body.AppendChild(SampleDocumentGenerator.CreatePlainParagraph("図 1 はシステム全体の構成を示している。"));
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        Assert.Contains(res.Diagnostics, d => d.RuleId == "FIG-01");
+        Assert.DoesNotContain(res.Diagnostics, d => d.RuleId == "FIG-02");
+
+        var cleanOut = Path.Combine(_tempDir, "body_fig_sentence_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var outBody = outDoc.MainDocumentPart!.Document!.Body!;
+        Assert.Contains("はシステム全体の構成を示している。", OpenXmlHelpers.GetParagraphPlainText(outBody.Elements<Paragraph>().Last()));
+        Assert.True(FigureGroupBuilder.TryFindGroupedCaptionParagraph(outBody.Elements<Paragraph>().ElementAt(1), out var capPara));
+        Assert.Contains("図 1-1", OpenXmlHelpers.GetParagraphPlainText(capPara!));
+    }
+
+    [Fact]
+    public void UngroupableFigures_OleObject_OuterTextBox_AndUngroupedFallback_GetCaptionsAndNeverSplitAcrossPages()
+    {
+        var path = Path.Combine(_tempDir, "ungroupable_keepnext.docx");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+            var body = main.Document.Body!;
+
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. 非グループ図の分離防止"));
+
+            // 1. EmbeddedObject (<w:object>) figure
+            var oleObj = new EmbeddedObject(new Vml.Shape { Style = "width:240pt;height:140pt" });
+            body.AppendChild(new Paragraph(new Run(oleObj)));
+
+            // 2. Drawing inside an outer TextBoxContent (<w:txbxContent>)
+            var innerDrawing = (Drawing)SampleDocumentGenerator.CreateDrawingParagraph(180 * 12700L, 100 * 12700L, "InnerTxbxFig")
+                .Descendants<Drawing>().First().CloneNode(true);
+            var outerShape = new WPS.WordprocessingShape(
+                new WPS.NonVisualDrawingProperties { Id = 301U, Name = "OuterContainer" },
+                new WPS.NonVisualDrawingShapeProperties { TextBox = true },
+                new WPS.ShapeProperties(
+                    new A.Transform2D(new A.Offset { X = 0L, Y = 0L }, new A.Extents { Cx = 3200000L, Cy = 2400000L }),
+                    new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle }),
+                new WPS.TextBoxInfo2(new TextBoxContent(new Paragraph(new Run(innerDrawing)))) { Id = 10 },
+                new WPS.TextBodyProperties { Wrap = A.TextWrappingValues.Square });
+            var outerInline = new DW.Inline(
+                new DW.Extent { Cx = 3200000L, Cy = 2400000L },
+                new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
+                new DW.DocProperties { Id = 302U, Name = "OuterDoc" },
+                new DW.NonVisualGraphicFrameDrawingProperties(),
+                new A.Graphic(new A.GraphicData(outerShape) { Uri = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape" }));
+            body.AppendChild(new Paragraph(new Run(new Drawing(outerInline))));
+
+            // 3. Inline figure with 1 blank line before manual caption (tested with grouping disabled)
+            body.AppendChild(SampleDocumentGenerator.CreateDrawingParagraph(240 * 12700L, 140 * 12700L, "BlankGapFig"));
+            body.AppendChild(new Paragraph());
+            body.AppendChild(SampleDocumentGenerator.CreatePlainParagraph("図3 空行を挟んだ図"));
+
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        profile.Rules.Figures.GroupFigureWithCaption = false;
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        Assert.Equal(4, res.TotalFigures); // 1 OLE + 1 outer-textbox shape + 1 inner drawing + 1 BlankGapFig
+        Assert.Equal(3, res.Diagnostics.Count(d => d.RuleId == "FIG-01"));
+        Assert.Single(res.Diagnostics, d => d.RuleId == "FIG-02");
+
+        var cleanOut = Path.Combine(_tempDir, "ungroupable_keepnext_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var outBody = outDoc.MainDocumentPart!.Document!.Body!;
+
+        // No nested TextBoxContent inside TextBoxContent
+        Assert.False(outBody.Descendants<TextBoxContent>().Any(tb => tb.Ancestors<TextBoxContent>().Any()));
+
+        // OLE paragraph must have KeepNext + KeepLines
+        var olePara = outBody.Elements<Paragraph>().First(p => p.Descendants<EmbeddedObject>().Any());
+        Assert.NotNull(olePara.ParagraphProperties?.KeepNext);
+        Assert.NotNull(olePara.ParagraphProperties?.KeepLines);
+
+        // BlankGapFig must have KeepNext + KeepLines and its blank spacer removed before its caption
+        var blankGapPara = outBody.Elements<Paragraph>().First(p =>
+            p.Descendants<DW.DocProperties>().Any(d => d.Name?.Value == "BlankGapFig"));
+        Assert.NotNull(blankGapPara.ParagraphProperties?.KeepNext);
+        Assert.NotNull(blankGapPara.ParagraphProperties?.KeepLines);
+        var nextAfterBlankGap = blankGapPara.NextSibling<Paragraph>()!;
+        Assert.Contains("図 1-4", OpenXmlHelpers.GetParagraphPlainText(nextAfterBlankGap));
+    }
+
+    [Fact]
+    public void LegacyVmlImagedataPicture_UpgradesToGroupedWgpWithCaption()
+    {
+        var path = Path.Combine(_tempDir, "vml_upgrade.docx");
+        byte[] png1x1 = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+        {
+            var main = doc.AddMainDocumentPart();
+            main.Document = new Document(new Body());
+            SampleDocumentGenerator.AddDefaultStyles(main);
+            var imgPart = main.AddImagePart(ImagePartType.Png);
+            using (var ms = new MemoryStream(png1x1)) imgPart.FeedData(ms);
+            string relId = main.GetIdOfPart(imgPart);
+
+            var body = main.Document.Body!;
+            body.AppendChild(SampleDocumentGenerator.CreateStyledParagraph("Heading1", "1. VML画像グループ化"));
+            var pict = new Picture(new Vml.Shape(new Vml.ImageData { RelationshipId = relId })
+            {
+                Style = "width:220pt;height:140pt"
+            });
+            body.AppendChild(new Paragraph(new Run(pict)));
+            main.Document.Save();
+        }
+
+        var profile = LinterProfile.CreateDefault();
+        var orch = new AnalysisOrchestrator();
+        var res = orch.AnalyzeFile(path, profile);
+
+        Assert.Single(res.Diagnostics, d => d.RuleId == "FIG-01");
+
+        var cleanOut = Path.Combine(_tempDir, "vml_upgrade_clean.docx");
+        var writeRes = orch.ApplyAndWrite(path, res, profile, new OutputOptions { Mode = OutputMode.Clean, OutputPath = cleanOut });
+        Assert.True(writeRes.ValidationErrorCount == 0, string.Join("\n", writeRes.ValidationErrors));
+
+        using var outDoc = WordprocessingDocument.Open(cleanOut, false);
+        var wgp = outDoc.MainDocumentPart!.Document!.Body!.Descendants<WPG.WordprocessingGroup>().Single();
+        Assert.Single(wgp.Elements<PIC.Picture>());
+        Assert.True(FigureGroupBuilder.TryFindGroupedCaptionParagraph(
+            outDoc.MainDocumentPart.Document.Body.Elements<Paragraph>().ElementAt(1), out var capPara));
+        Assert.Contains("図 1-1", OpenXmlHelpers.GetParagraphPlainText(capPara!));
     }
 }

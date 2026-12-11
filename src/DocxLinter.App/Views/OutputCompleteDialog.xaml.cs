@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using DocxLinter.App.Services;
 using DocxLinter.Core.Models;
 
 namespace DocxLinter.App.Views;
@@ -46,33 +46,24 @@ public partial class OutputCompleteDialog : Window
 
     private void OpenFileButton_Click(object sender, RoutedEventArgs e)
     {
-        if (File.Exists(_primaryOutputPath))
-        {
-            Process.Start(new ProcessStartInfo(_primaryOutputPath) { UseShellExecute = true });
-        }
+        ShellFileOpener.OpenFileWithFallback(_primaryOutputPath, this);
     }
 
     private void OpenFolderButton_Click(object sender, RoutedEventArgs e)
     {
-        if (File.Exists(_primaryOutputPath))
-        {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{_primaryOutputPath}\"") { UseShellExecute = true });
-        }
-        else
-        {
-            var dir = Path.GetDirectoryName(_primaryOutputPath);
-            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-            {
-                Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
-            }
-        }
+        ShellFileOpener.SelectInExplorer(_primaryOutputPath);
     }
 
     private void OpenAuditButton_Click(object sender, RoutedEventArgs e)
     {
         if (!string.IsNullOrEmpty(_auditLogPath) && File.Exists(_auditLogPath))
         {
-            Process.Start(new ProcessStartInfo(_auditLogPath) { UseShellExecute = true });
+            var viewer = new AuditLogViewerWindow(_auditLogPath) { Owner = this };
+            viewer.ShowDialog();
+        }
+        else
+        {
+            MessageBox.Show(this, "監査ログファイルが見つかりません。", "情報 - DocxLinter", MessageBoxButton.OK, MessageBoxImage.Information);
         }
     }
 

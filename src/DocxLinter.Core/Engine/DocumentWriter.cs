@@ -183,7 +183,9 @@ public sealed class DocumentWriter
             }
         }
 
-        var bodyParagraphs = body.Descendants<Paragraph>().ToList();
+        var bodyParagraphs = body.Descendants<Paragraph>()
+            .Where(p => !p.Ancestors<AlternateContentFallback>().Any())
+            .ToList();
         var bodyTables = body.Elements<Table>().Where(t => t.Elements<TableRow>().Any()).ToList();
         var numbering = new NumberingResolver(mainPart);
         var styleResolver = new StyleHierarchyResolver(mainPart, numbering);
@@ -200,6 +202,27 @@ public sealed class DocumentWriter
         FigureGroupBuilder.FindMaxDrawingAndTextBoxIds(body, out uint nextDrawingId, out ushort nextTextBoxId);
         bool anyGroupsCreated = false;
         var redirectedFigureParas = new Dictionary<Paragraph, Paragraph>();
+        var splitFigureParas = new Dictionary<(Paragraph OrigPara, int SubIdx), Paragraph>();
+
+        // Pre-split paragraphs containing multiple qualifying figures (or inline figure + prose) so every figure gets its own paragraph & caption
+        var candidateSplitParas = new HashSet<Paragraph>();
+        foreach (var diag in selected)
+        {
+            if (diag.Fix?.Kind is FixKind.InsertMissingFigureCaption or FixKind.GroupFigureAndExistingCaption or FixKind.ConvertFloatingFigureWrapToTopAndBottom or FixKind.AlignAndKeepFigureWithCaption)
+            {
+                if (diag.ParagraphIndex >= 1 && diag.ParagraphIndex <= bodyParagraphs.Count)
+                    candidateSplitParas.Add(bodyParagraphs[diag.ParagraphIndex - 1]);
+            }
+            else if (diag.Fix?.Kind == FixKind.ConvertManualCaptionToField &&
+                     diag.Fix.IntParam1 is int fIdx && fIdx >= 1 && fIdx <= bodyParagraphs.Count)
+            {
+                candidateSplitParas.Add(bodyParagraphs[fIdx - 1]);
+            }
+        }
+        foreach (var candP in candidateSplitParas)
+        {
+            PrepareSplitFigureParagraphs(candP, profile.Rules.Figures, splitFigureParas);
+        }
 
         // 1. Style-level fixes first
         foreach (var diag in selected.Where(d => d.PartLocation == "Style"))
@@ -219,8 +242,8 @@ public sealed class DocumentWriter
         // 2. Non-structural paragraph & table fixes
         var delayedRemovals = new List<(Paragraph Para, int SpacingAfterTwips, DiagnosticItem Diag)>();
         var delayedSplits = new List<(Paragraph Para, DiagnosticItem Diag)>();
-        var delayedCaptionInserts = new List<(Paragraph FigPara, DiagnosticItem Diag)>();
-        var delayedFigureGroupings = new List<(Paragraph FigPara, Paragraph CapPara, bool ConvertManual, DiagnosticItem Diag)>();
+        var delayedCaptionInserts = new List<(Paragraph OrigFigPara, int SubIdx, DiagnosticItem Diag)>();
+        var delayedFigureGroupings = new List<(Paragraph OrigFigPara, int SubIdx, Paragraph CapPara, bool ConvertManual, DiagnosticItem Diag)>();
         var delayedTableCaptionInserts = new List<(Table Tbl, DiagnosticItem Diag)>();
         var wrapConvertedParas = new HashSet<Paragraph>();
 
@@ -268,7 +291,7 @@ public sealed class DocumentWriter
                     break;
 
                 case FixKind.InsertMissingFigureCaption:
-                    delayedCaptionInserts.Add((p, diag));
+                    delayedCaptionInserts.Add((p, fix.IntParam2 ?? 0, diag));
                     fieldsModified = true;
                     break;
 
@@ -336,13 +359,20 @@ public sealed class DocumentWriter
                         fix.IntParam1 is int figIdxForManual &&
                         figIdxForManual >= 1 && figIdxForManual <= bodyParagraphs.Count)
                     {
-                        delayedFigureGroupings.Add((bodyParagraphs[figIdxForManual - 1], p, true, diag));
+                        delayedFigureGroupings.Add((bodyParagraphs[figIdxForManual - 1], fix.IntParam2 ?? 0, p, true, diag));
                     }
                     else
                     {
                         ConvertParagraphToFieldCaption(
                             p, profile.Rules.Figures, fix.StringParam1 ?? "図 1", fix.StringParam2 ?? "_RefDocxLinter0001",
                             fix.StringParam3 ?? "", ref nextBookmarkId, trackChanges, author, ref revIdCounter, revDate);
+                        if (fix.IntParam1 is int fIdxNonGrp && fIdxNonGrp >= 1 && fIdxNonGrp <= bodyParagraphs.Count)
+                        {
+                            var fp = ResolveTargetFigureParagraph(
+                                bodyParagraphs[fIdxNonGrp - 1], fix.IntParam2 ?? 0, splitFigureParas, redirectedFigureParas);
+                            bool capAbove = profile.Rules.Figures.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase);
+                            EnforceFigureAndCaptionStayOnSamePage(fp, p, capAbove, trackChanges, author, ref revIdCounter, revDate);
+                        }
                         RecordFix(appliedFixes, diag);
                     }
                     fieldsModified = true;
@@ -352,7 +382,7 @@ public sealed class DocumentWriter
                     if (fix.IntParam1 is int capIdxForGroup &&
                         capIdxForGroup >= 1 && capIdxForGroup <= bodyParagraphs.Count)
                     {
-                        delayedFigureGroupings.Add((p, bodyParagraphs[capIdxForGroup - 1], false, diag));
+                        delayedFigureGroupings.Add((p, fix.IntParam2 ?? 0, bodyParagraphs[capIdxForGroup - 1], false, diag));
                     }
                     break;
 
@@ -365,13 +395,15 @@ public sealed class DocumentWriter
                     break;
 
                 case FixKind.AlignAndKeepFigureWithCaption:
+                {
+                    var fp = ResolveTargetFigureParagraph(p, 0, splitFigureParas, redirectedFigureParas);
+                    var capP = fix.IntParam1 is int capIdx && capIdx > 0 && capIdx <= bodyParagraphs.Count ? bodyParagraphs[capIdx - 1] : null;
                     ApplyFigureAlignAndKeep(
-                        redirectedFigureParas.GetValueOrDefault(p, p),
-                        fix.IntParam1 is int capIdx && capIdx > 0 && capIdx <= bodyParagraphs.Count ? bodyParagraphs[capIdx - 1] : null,
-                        profile.Rules.Figures, fix.StringParam1 ?? "Center", fix.BoolParam1,
+                        fp, capP, profile.Rules.Figures, fix.StringParam1 ?? "Center", fix.BoolParam1,
                         trackChanges, author, ref revIdCounter, revDate);
                     RecordFix(appliedFixes, diag);
                     break;
+                }
 
                 case FixKind.ConvertManualTableCaptionToField:
                     EnsureCaptionStyleExists(mainPart, profile.Rules.Tables.CaptionStyleId);
@@ -434,8 +466,33 @@ public sealed class DocumentWriter
                     break;
 
                 case FixKind.ConvertFloatingFigureWrapToTopAndBottom:
-                    if (FigureGroupBuilder.NormalizeFigureOverlapAndFooterSafety(
-                            p, pageMetrics, profile.Rules.Figures, ref nextDrawingId, out var effectiveFigPara))
+                {
+                    var splitTargets = splitFigureParas
+                        .Where(kv => ReferenceEquals(kv.Key.OrigPara, p))
+                        .OrderBy(kv => kv.Key.SubIdx)
+                        .Select(kv => kv.Value)
+                        .ToList();
+                    if (splitTargets.Count > 0)
+                    {
+                        bool anyNorm = false;
+                        foreach (var sp in splitTargets)
+                        {
+                            if (FigureGroupBuilder.NormalizeFigureOverlapAndFooterSafety(
+                                    sp, pageMetrics, profile.Rules.Figures, ref nextDrawingId, out var effSplit))
+                            {
+                                wrapConvertedParas.Add(sp);
+                                if (!ReferenceEquals(effSplit, sp))
+                                {
+                                    redirectedFigureParas[sp] = effSplit;
+                                    wrapConvertedParas.Add(effSplit);
+                                }
+                                anyNorm = true;
+                            }
+                        }
+                        if (anyNorm) RecordFix(appliedFixes, diag);
+                    }
+                    else if (FigureGroupBuilder.NormalizeFigureOverlapAndFooterSafety(
+                                 p, pageMetrics, profile.Rules.Figures, ref nextDrawingId, out var effectiveFigPara))
                     {
                         wrapConvertedParas.Add(p);
                         if (!ReferenceEquals(effectiveFigPara, p))
@@ -446,6 +503,7 @@ public sealed class DocumentWriter
                         RecordFix(appliedFixes, diag);
                     }
                     break;
+                }
 
                 case FixKind.FixInlineFigureExactLineSpacing:
                     ApplyFixInlineExactLineSpacing(p, trackChanges, author, ref revIdCounter, revDate);
@@ -455,9 +513,10 @@ public sealed class DocumentWriter
         }
 
         // 3. Structural insertions (FIG-01 & TBL-01) and Figure Grouping (FIG-01/02/07)
-        foreach (var (origFigPara, diag) in delayedCaptionInserts)
+        bool figCaptionAbove = profile.Rules.Figures.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase);
+        foreach (var (origFigPara, subIdx, diag) in delayedCaptionInserts)
         {
-            var figPara = redirectedFigureParas.GetValueOrDefault(origFigPara, origFigPara);
+            var figPara = ResolveTargetFigureParagraph(origFigPara, subIdx, splitFigureParas, redirectedFigureParas);
             var fix = diag.Fix!;
             EnsureCaptionStyleExists(mainPart, profile.Rules.Figures.CaptionStyleId);
             var capPara = BuildNewCaptionParagraph(
@@ -481,11 +540,12 @@ public sealed class DocumentWriter
                 continue;
             }
 
-            if (profile.Rules.Figures.CaptionPosition.Equals("Above", StringComparison.OrdinalIgnoreCase))
+            if (figCaptionAbove)
             {
                 figPara.InsertBeforeSelf(capPara);
             }
-            else if (!wrapConvertedParas.Contains(figPara) &&
+            else if ((fix.IntParam3 ?? 1) <= 1 &&
+                     !wrapConvertedParas.Contains(figPara) &&
                      fix.IntParam1 is int insertAfterIdx &&
                      insertAfterIdx >= 1 && insertAfterIdx <= bodyParagraphs.Count)
             {
@@ -500,12 +560,14 @@ public sealed class DocumentWriter
             {
                 figPara.InsertAfterSelf(capPara);
             }
+
+            EnforceFigureAndCaptionStayOnSamePage(figPara, capPara, figCaptionAbove, trackChanges, author, ref revIdCounter, revDate);
             RecordFix(appliedFixes, diag);
         }
 
-        foreach (var (origFigPara, oldCapPara, convertManual, diag) in delayedFigureGroupings)
+        foreach (var (origFigPara, subIdx, oldCapPara, convertManual, diag) in delayedFigureGroupings)
         {
-            var figPara = redirectedFigureParas.GetValueOrDefault(origFigPara, origFigPara);
+            var figPara = ResolveTargetFigureParagraph(origFigPara, subIdx, splitFigureParas, redirectedFigureParas);
             var fix = diag.Fix!;
             EnsureCaptionStyleExists(mainPart, profile.Rules.Figures.CaptionStyleId);
             Paragraph capForGroup;
@@ -531,6 +593,10 @@ public sealed class DocumentWriter
                     figPara, capForGroup, profile.Rules.Figures, ref nextDrawingId, ref nextTextBoxId, pageMetrics))
             {
                 anyGroupsCreated = true;
+                if (!trackChanges)
+                {
+                    RemoveEmptySpacerParagraphsBetween(figPara, oldCapPara, figCaptionAbove);
+                }
                 if (trackChanges)
                 {
                     var oldText = OpenXmlHelpers.GetParagraphPlainText(oldCapPara);
@@ -560,12 +626,16 @@ public sealed class DocumentWriter
                 }
                 RecordFix(appliedFixes, diag);
             }
-            else if (convertManual)
+            else
             {
-                ConvertParagraphToFieldCaption(
-                    oldCapPara, profile.Rules.Figures, fix.StringParam1 ?? "図 1", fix.StringParam2 ?? "_RefDocxLinter0001",
-                    fix.StringParam3 ?? "", ref nextBookmarkId, trackChanges, author, ref revIdCounter, revDate);
-                RecordFix(appliedFixes, diag);
+                if (convertManual)
+                {
+                    ConvertParagraphToFieldCaption(
+                        oldCapPara, profile.Rules.Figures, fix.StringParam1 ?? "図 1", fix.StringParam2 ?? "_RefDocxLinter0001",
+                        fix.StringParam3 ?? "", ref nextBookmarkId, trackChanges, author, ref revIdCounter, revDate);
+                    RecordFix(appliedFixes, diag);
+                }
+                EnforceFigureAndCaptionStayOnSamePage(figPara, oldCapPara, figCaptionAbove, trackChanges, author, ref revIdCounter, revDate);
             }
         }
 
@@ -1540,7 +1610,273 @@ public sealed class DocumentWriter
             }
             if (trackChanges && oldCapPPr is not null)
                 SetPPrChange(capPPr, oldCapPPr, author, ref revId, revDate);
+
+            if (requireKeepWithNext)
+            {
+                EnforceFigureAndCaptionStayOnSamePage(figPara, captionPara, captionAbove, trackChanges, author, ref revId, revDate);
+            }
         }
+    }
+
+    private static Paragraph ResolveTargetFigureParagraph(
+        Paragraph origPara,
+        int subIdx,
+        Dictionary<(Paragraph OrigPara, int SubIdx), Paragraph> splitFigureParas,
+        Dictionary<Paragraph, Paragraph> redirectedFigureParas)
+    {
+        var basePara = splitFigureParas.TryGetValue((origPara, subIdx), out var sp) ? sp : origPara;
+        return redirectedFigureParas.GetValueOrDefault(basePara, basePara);
+    }
+
+    private static void PrepareSplitFigureParagraphs(
+        Paragraph p,
+        FiguresRuleConfig cfg,
+        Dictionary<(Paragraph OrigPara, int SubIdx), Paragraph> splitFigureParas)
+    {
+        var qualEls = OpenXmlHelpers.GetQualifyingFigureElements(p, cfg.MinImageWidthPt, cfg.MinImageHeightPt);
+        if (qualEls.Count == 0) return;
+
+        bool hasText = !string.IsNullOrWhiteSpace(OpenXmlHelpers.GetParagraphPlainText(p));
+        var prot = OpenXmlHelpers.AnalyzeProtection(p);
+        bool needsSplit = qualEls.Count >= 2 || (qualEls.Count == 1 && hasText && prot.HasInlineDrawing && !prot.HasFloatingDrawing);
+        if (!needsSplit) return;
+
+        var qualSet = new HashSet<OpenXmlElement>(qualEls);
+        var segments = new List<(bool IsFigure, int SubIdx, List<OpenXmlElement> Elements)>();
+        var currentTextSeg = new List<OpenXmlElement>();
+        int nextSub = 0;
+
+        foreach (var child in p.ChildElements.Where(c => c is not ParagraphProperties).ToList())
+        {
+            if (child is Run r)
+            {
+                var runQuals = r.Descendants<OpenXmlElement>().Where(e => qualSet.Contains(e)).ToList();
+                if (runQuals.Count > 0)
+                {
+                    // Split this run into non-figure sub-runs and individual figure runs
+                    var pendingRunChildren = new List<OpenXmlElement>();
+                    void FlushTextRun()
+                    {
+                        if (pendingRunChildren.Count == 0) return;
+                        bool hasMeaningful = pendingRunChildren.Any(x =>
+                            x is not Break b || (b.Type?.Value == BreakValues.Page));
+                        if (hasMeaningful)
+                        {
+                            var tr = new Run();
+                            if (r.RunProperties is not null)
+                                tr.RunProperties = (RunProperties)r.RunProperties.CloneNode(true);
+                            foreach (var pc in pendingRunChildren)
+                                tr.AppendChild(pc.CloneNode(true));
+                            currentTextSeg.Add(tr);
+                        }
+                        pendingRunChildren.Clear();
+                    }
+
+                    foreach (var rc in r.ChildElements)
+                    {
+                        var directQual = qualSet.Contains(rc)
+                            ? rc
+                            : rc.Descendants<OpenXmlElement>().FirstOrDefault(e => qualSet.Contains(e));
+                        if (directQual is not null)
+                        {
+                            FlushTextRun();
+                            if (currentTextSeg.Count > 0)
+                            {
+                                segments.Add((false, -1, currentTextSeg));
+                                currentTextSeg = new List<OpenXmlElement>();
+                            }
+                            var figRun = new Run(rc.CloneNode(true));
+                            if (r.RunProperties is not null)
+                                figRun.RunProperties = (RunProperties)r.RunProperties.CloneNode(true);
+                            segments.Add((true, nextSub++, [figRun]));
+                        }
+                        else if (rc is Break b && (b.Type is null || b.Type.Value == BreakValues.TextWrapping))
+                        {
+                            // Soft line break between figures/text acts as segment separator
+                            FlushTextRun();
+                            if (currentTextSeg.Count > 0)
+                            {
+                                segments.Add((false, -1, currentTextSeg));
+                                currentTextSeg = new List<OpenXmlElement>();
+                            }
+                        }
+                        else
+                        {
+                            pendingRunChildren.Add(rc);
+                        }
+                    }
+                    FlushTextRun();
+                    continue;
+                }
+            }
+
+            currentTextSeg.Add(child.CloneNode(true));
+        }
+
+        if (currentTextSeg.Count > 0)
+            segments.Add((false, -1, currentTextSeg));
+
+        if (segments.Count(s => s.IsFigure) == 0) return;
+
+        var origPPr = p.ParagraphProperties is not null
+            ? (ParagraphProperties)p.ParagraphProperties.CloneNode(true)
+            : null;
+
+        bool reusedOriginal = false;
+        Paragraph anchor = p;
+        for (int sIdx = 0; sIdx < segments.Count; sIdx++)
+        {
+            var seg = segments[sIdx];
+            Paragraph targetP;
+            if (!reusedOriginal)
+            {
+                reusedOriginal = true;
+                foreach (var c in p.ChildElements.Where(c => c is not ParagraphProperties).ToList())
+                    c.Remove();
+                targetP = p;
+            }
+            else
+            {
+                targetP = new Paragraph();
+                if (origPPr is not null)
+                    targetP.ParagraphProperties = (ParagraphProperties)origPPr.CloneNode(true);
+                anchor.InsertAfterSelf(targetP);
+                anchor = targetP;
+            }
+
+            foreach (var el in seg.Elements)
+                targetP.AppendChild(el);
+
+            if (seg.IsFigure)
+            {
+                var figPPr = EnsurePPr(targetP);
+                figPPr.SpacingBetweenLines ??= new SpacingBetweenLines();
+                if (figPPr.SpacingBetweenLines.LineRule?.Value == LineSpacingRuleValues.Exact)
+                {
+                    figPPr.SpacingBetweenLines.Line = "240";
+                    figPPr.SpacingBetweenLines.LineRule = LineSpacingRuleValues.Auto;
+                }
+                figPPr.Indentation = new Indentation { Left = "0", LeftChars = 0, FirstLine = "0", FirstLineChars = 0 };
+                figPPr.Justification = new Justification { Val = OpenXmlHelpers.ParseJustification(cfg.Alignment) };
+                splitFigureParas[(p, seg.SubIdx)] = targetP;
+            }
+        }
+    }
+
+    private static void RemoveEmptySpacerParagraphsBetween(Paragraph figPara, Paragraph capPara, bool captionAbove)
+    {
+        if (figPara.Parent is null || !ReferenceEquals(figPara.Parent, capPara.Parent))
+            return;
+
+        Paragraph upper = captionAbove ? capPara : figPara;
+        Paragraph lower = captionAbove ? figPara : capPara;
+        var toRemove = new List<Paragraph>();
+        var cur = upper.NextSibling();
+        while (cur is not null && !ReferenceEquals(cur, lower))
+        {
+            if (cur is Paragraph ep &&
+                OpenXmlHelpers.IsEmptyParagraph(ep) &&
+                ep.ParagraphProperties?.SectionProperties is null &&
+                !ep.Descendants<Break>().Any(b => b.Type?.Value == BreakValues.Page))
+            {
+                toRemove.Add(ep);
+                cur = cur.NextSibling();
+            }
+            else
+            {
+                return;
+            }
+        }
+
+        if (ReferenceEquals(cur, lower))
+        {
+            foreach (var ep in toRemove)
+                ep.Remove();
+        }
+    }
+
+    private static void EnforceFigureAndCaptionStayOnSamePage(
+        Paragraph figPara,
+        Paragraph capPara,
+        bool captionAbove,
+        bool trackChanges,
+        string author,
+        ref int revId,
+        DateTime revDate)
+    {
+        if (figPara.Parent is not null && ReferenceEquals(figPara.Parent, capPara.Parent))
+        {
+            Paragraph upper0 = captionAbove ? capPara : figPara;
+            Paragraph lower0 = captionAbove ? figPara : capPara;
+            var spacers = new List<Paragraph>();
+            var cur = upper0.NextSibling();
+            bool allEmpty = true;
+            while (cur is not null && !ReferenceEquals(cur, lower0))
+            {
+                if (cur is Paragraph ep &&
+                    OpenXmlHelpers.IsEmptyParagraph(ep) &&
+                    ep.ParagraphProperties?.SectionProperties is null &&
+                    !ep.Descendants<Break>().Any(b => b.Type?.Value == BreakValues.Page))
+                {
+                    spacers.Add(ep);
+                    cur = cur.NextSibling();
+                }
+                else
+                {
+                    allEmpty = false;
+                    break;
+                }
+            }
+
+            var figProt = OpenXmlHelpers.AnalyzeProtection(figPara);
+            bool isFloatingOnly = figProt.HasFloatingDrawing && !figProt.HasInlineDrawing;
+
+            if (allEmpty && ReferenceEquals(cur, lower0) && spacers.Count > 0)
+            {
+                if (!isFloatingOnly && spacers.Count <= 2)
+                {
+                    foreach (var sp in spacers)
+                    {
+                        if (trackChanges)
+                        {
+                            var spPPr = EnsurePPr(sp);
+                            spPPr.KeepNext = new KeepNext();
+                            spPPr.ParagraphMarkRunProperties ??= new ParagraphMarkRunProperties();
+                            spPPr.ParagraphMarkRunProperties.Deleted = new Deleted
+                            {
+                                Id = (revId++).ToString(CultureInfo.InvariantCulture),
+                                Author = author,
+                                Date = revDate
+                            };
+                        }
+                        else
+                        {
+                            sp.Remove();
+                        }
+                    }
+                }
+                else
+                {
+                    // Preserve intentional floating-figure layout spacers, but bridge KeepNext across them
+                    foreach (var sp in spacers)
+                    {
+                        var spPPr = EnsurePPr(sp);
+                        spPPr.KeepNext = new KeepNext();
+                    }
+                }
+            }
+        }
+
+        Paragraph upper = captionAbove ? capPara : figPara;
+        Paragraph lower = captionAbove ? figPara : capPara;
+
+        var upperPPr = EnsurePPr(upper);
+        upperPPr.KeepNext = new KeepNext();
+        upperPPr.KeepLines = new KeepLines();
+
+        var lowerPPr = EnsurePPr(lower);
+        lowerPPr.KeepLines = new KeepLines();
+        lowerPPr.PageBreakBefore = null;
     }
 
     private static void SplitParagraphAtSoftBreaks(Paragraph p)
@@ -1625,7 +1961,9 @@ public sealed class DocumentWriter
             .DefaultIfEmpty(0)
             .Max() + 1;
 
-        var bodyParagraphs = body.Descendants<Paragraph>().ToList();
+        var bodyParagraphs = body.Descendants<Paragraph>()
+            .Where(p => !p.Ancestors<AlternateContentFallback>().Any())
+            .ToList();
         var now = DateTime.UtcNow;
 
         foreach (var diag in diagnostics)
@@ -2357,7 +2695,9 @@ public sealed class DocumentWriter
         var styleResolver = new StyleHierarchyResolver(mainPart, numbering);
         numbering.ResetCounters();
 
-        var bodyParagraphs = body.Descendants<Paragraph>().ToList();
+        var bodyParagraphs = body.Descendants<Paragraph>()
+            .Where(p => !p.Ancestors<AlternateContentFallback>().Any())
+            .ToList();
         var chapterNumsByLevel = new int[7];
         var seqCounters = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 

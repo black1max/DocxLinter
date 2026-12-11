@@ -195,6 +195,7 @@ public static class OpenXmlHelpers
     {
         if (p.Descendants<Drawing>().Any() ||
             p.Descendants<Picture>().Any() ||
+            p.Descendants<EmbeddedObject>().Any() ||
             p.Descendants<MathML.OfficeMath>().Any() ||
             p.Descendants<MathML.Paragraph>().Any() ||
             p.Descendants<Break>().Any() ||
@@ -367,18 +368,15 @@ public static class OpenXmlHelpers
         foreach (var pict in p.Descendants<Picture>())
         {
             if (pict.Ancestors<AlternateContentFallback>().Any()) continue;
+            if (pict.Ancestors<EmbeddedObject>().Any()) continue;
             if (pict.Ancestors<Paragraph>().FirstOrDefault() != p) continue;
             hasDrawing = true;
             anyOpaqueOrTextDrawing = true;
 
-            foreach (var vmlEl in pict.ChildElements.Where(c => c is Vml.Shape or Vml.Group))
+            foreach (var vmlEl in pict.Descendants<OpenXmlElement>()
+                         .Where(c => c is Vml.Shape or Vml.Group or Vml.Rectangle or Vml.RoundRectangle or Vml.Oval or Vml.ImageFile))
             {
-                string style = vmlEl switch
-                {
-                    Vml.Shape s => s.Style?.Value ?? "",
-                    Vml.Group g => g.Style?.Value ?? "",
-                    _ => ""
-                };
+                string style = vmlEl.GetAttributes().FirstOrDefault(a => a.LocalName == "style").Value ?? "";
                 double w = 0, h = 0;
                 if (!string.IsNullOrEmpty(style))
                 {
@@ -429,6 +427,47 @@ public static class OpenXmlHelpers
             }
         }
 
+        foreach (var obj in p.Descendants<EmbeddedObject>())
+        {
+            if (obj.Ancestors<AlternateContentFallback>().Any()) continue;
+            if (obj.Ancestors<Paragraph>().FirstOrDefault() != p) continue;
+            hasDrawing = true;
+            anyOpaqueOrTextDrawing = true;
+
+            bool foundVmlSize = false;
+            foreach (var vmlEl in obj.Descendants<OpenXmlElement>()
+                         .Where(c => c is Vml.Shape or Vml.Group or Vml.Rectangle or Vml.RoundRectangle or Vml.Oval or Vml.ImageFile))
+            {
+                string style = vmlEl.GetAttributes().FirstOrDefault(a => a.LocalName == "style").Value ?? "";
+                if (!string.IsNullOrEmpty(style))
+                {
+                    var (w, h) = ParseVmlDimensionsPt(style);
+                    if (w > 0 && h > 0)
+                    {
+                        foundVmlSize = true;
+                        maxW = Math.Max(maxW, w);
+                        maxH = Math.Max(maxH, h);
+                    }
+                }
+                if (style.Contains("position:absolute", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasFloatingDrawing = true;
+                    floatingAnchorCount++;
+                    hasBehindTextOrNoWrap = true;
+                }
+                else
+                {
+                    hasInlineDrawing = true;
+                }
+            }
+            if (!foundVmlSize)
+            {
+                hasInlineDrawing = true;
+                maxW = Math.Max(maxW, 150.0);
+                maxH = Math.Max(maxH, 100.0);
+            }
+        }
+
         bool isInsideTable = p.Ancestors<Table>().Any();
         bool isInsideTextBox = p.Ancestors<TextBoxContent>().Any();
         bool transparentOverlayOnly = anyShapePresent && !anyOpaqueOrTextDrawing && !hasInlineDrawing && !hasBehindDocDrawing;
@@ -458,6 +497,88 @@ public static class OpenXmlHelpers
             IsInsideTable = isInsideTable,
             IsInsideTextBox = isInsideTextBox
         };
+    }
+
+    public static List<OpenXmlElement> GetQualifyingFigureElements(Paragraph p, double minWidthPt, double minHeightPt)
+    {
+        var result = new List<OpenXmlElement>();
+        foreach (var el in p.Descendants<OpenXmlElement>())
+        {
+            if (el is not (Drawing or Picture or EmbeddedObject)) continue;
+            if (el.Ancestors<AlternateContentFallback>().Any()) continue;
+            if (el.Ancestors<Paragraph>().FirstOrDefault() != p) continue;
+            if (el is Picture && el.Ancestors<EmbeddedObject>().Any()) continue;
+
+            if (el is Drawing d)
+            {
+                double wPt = 0, hPt = 0;
+                bool isFullPageBg = false;
+
+                if (d.GetFirstChild<DrawingML.Inline>() is { } inline)
+                {
+                    if (inline.Extent?.Cx?.HasValue == true) wPt = EmuToPoints(inline.Extent.Cx.Value);
+                    if (inline.Extent?.Cy?.HasValue == true) hPt = EmuToPoints(inline.Extent.Cy.Value);
+                }
+                else if (d.GetFirstChild<DrawingML.Anchor>() is { } anchor)
+                {
+                    if (anchor.Extent?.Cx?.HasValue == true) wPt = EmuToPoints(anchor.Extent.Cx.Value);
+                    if (anchor.Extent?.Cy?.HasValue == true) hPt = EmuToPoints(anchor.Extent.Cy.Value);
+                    bool behind = anchor.BehindDoc?.Value == true;
+                    isFullPageBg = behind && wPt >= 420.0 && hPt >= 550.0;
+                }
+
+                if (!isFullPageBg && wPt >= minWidthPt && hPt >= minHeightPt)
+                    result.Add(d);
+            }
+            else if (el is Picture pict)
+            {
+                double maxW = 0, maxH = 0;
+                bool anyNegZ = false;
+                foreach (var vmlEl in pict.Descendants<OpenXmlElement>()
+                             .Where(c => c is Vml.Shape or Vml.Group or Vml.Rectangle or Vml.RoundRectangle or Vml.Oval or Vml.ImageFile))
+                {
+                    string style = vmlEl.GetAttributes().FirstOrDefault(a => a.LocalName == "style").Value ?? "";
+                    if (!string.IsNullOrEmpty(style))
+                    {
+                        var (w, h) = ParseVmlDimensionsPt(style);
+                        maxW = Math.Max(maxW, w);
+                        maxH = Math.Max(maxH, h);
+                        if (style.Contains("position:absolute", StringComparison.OrdinalIgnoreCase) &&
+                            Regex.IsMatch(style, @"z-index\s*:\s*-[0-9]+", RegexOptions.IgnoreCase))
+                        {
+                            anyNegZ = true;
+                        }
+                    }
+                }
+                bool isFullPageBg = anyNegZ && maxW >= 420.0 && maxH >= 550.0;
+                if (!isFullPageBg && maxW >= minWidthPt && maxH >= minHeightPt)
+                    result.Add(pict);
+            }
+            else if (el is EmbeddedObject obj)
+            {
+                double maxW = 0, maxH = 0;
+                bool foundSize = false;
+                foreach (var vmlEl in obj.Descendants<OpenXmlElement>()
+                             .Where(c => c is Vml.Shape or Vml.Group or Vml.Rectangle or Vml.RoundRectangle or Vml.Oval or Vml.ImageFile))
+                {
+                    string style = vmlEl.GetAttributes().FirstOrDefault(a => a.LocalName == "style").Value ?? "";
+                    if (!string.IsNullOrEmpty(style))
+                    {
+                        var (w, h) = ParseVmlDimensionsPt(style);
+                        if (w > 0 && h > 0)
+                        {
+                            foundSize = true;
+                            maxW = Math.Max(maxW, w);
+                            maxH = Math.Max(maxH, h);
+                        }
+                    }
+                }
+                if (!foundSize) { maxW = 150.0; maxH = 100.0; }
+                if (maxW >= minWidthPt && maxH >= minHeightPt)
+                    result.Add(obj);
+            }
+        }
+        return result;
     }
 
     public static FloatingLayoutZones AnalyzeFloatingZones(

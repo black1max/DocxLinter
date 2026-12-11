@@ -23,6 +23,8 @@ public sealed class FigureContext
     public bool CanBeGrouped { get; set; }
     public bool NeedsGroupingWithExistingCaption { get; set; }
     public int InsertCaptionAfterParagraphIndex { get; set; }
+    public int DrawingSubIndex { get; init; }
+    public int TotalFiguresInParagraph { get; init; } = 1;
 }
 
 public sealed class CrossRefIssue
@@ -58,6 +60,46 @@ public sealed class CaptionAndCrossRefResolver
     private static readonly Regex HeadingManualNumRegex = new(
         @"^\s*(?:第\s*(?<ch>[0-9０-９]+)\s*章|(?<ch2>[0-9０-９]+)(?:\.[0-9０-９]+)*[\.\s　])",
         RegexOptions.Compiled);
+
+    private static readonly Regex BodyParticleAfterFigureRegex = new(
+        @"^(?:は[、,\s　]|が[、,\s　]|を|では|には|とは|において|について|から|より)|^(?:は|が).*(?:。|示す|表す|である|です|ます)",
+        RegexOptions.Compiled);
+
+    public static bool IsLikelyManualFigureCaptionText(string text, out Match match)
+    {
+        match = Match.Empty;
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 100)
+            return false;
+
+        if (text.Contains("を参照", StringComparison.Ordinal) ||
+            text.Contains("参照のこと", StringComparison.Ordinal) ||
+            text.Contains("に示す", StringComparison.Ordinal) ||
+            text.Contains("に示すように", StringComparison.Ordinal) ||
+            text.Contains("のとおり", StringComparison.Ordinal) ||
+            text.Contains("の通り", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var m = ManualCaptionRegex.Match(text);
+        if (!m.Success) return false;
+
+        string title = m.Groups["title"].Value.Trim();
+        if (!string.IsNullOrEmpty(title))
+        {
+            if (BodyParticleAfterFigureRegex.IsMatch(title))
+                return false;
+
+            if (text.EndsWith('。') || text.EndsWith('！') || text.EndsWith('？'))
+            {
+                if (Regex.IsMatch(title, @"(?:示す|表す|ある|いる|なる|する|れる|ます|です)[。！？]$"))
+                    return false;
+            }
+        }
+
+        match = m;
+        return true;
+    }
 
     public CaptionAndCrossRefResolution Resolve(
         IReadOnlyList<Paragraph> bodyParagraphs,
@@ -135,183 +177,222 @@ public sealed class CaptionAndCrossRefResolver
                 numbering.AdvanceCounterAndFormat(otherNid, st.Ilvl ?? 0);
             }
 
-            if (!prot.IsQualifyingFigure(config.MinImageWidthPt, config.MinImageHeightPt))
+            var qualEls = OpenXmlHelpers.GetQualifyingFigureElements(p, config.MinImageWidthPt, config.MinImageHeightPt);
+            if (qualEls.Count == 0)
                 continue;
 
-            seqInChapterOrDoc++;
-            int chapDisplay = currentChapter > 0 ? currentChapter : 1;
-            string expectedLabel = config.IncludeChapterNumber
-                ? $"{config.LabelPrefix}{chapDisplay}{config.ChapterSeparator}{seqInChapterOrDoc}"
-                : $"{config.LabelPrefix}{seqInChapterOrDoc}";
-
-            Paragraph? captionPara = null;
-            EffectiveParagraphStyle? captionStyle = null;
-            bool hasCaption = false;
-            bool isManualCaption = false;
-            bool needsSeqCacheSync = false;
-            bool isAlreadyGrouped = false;
-            bool canBeGrouped = false;
-            int? resolvedCaptionIdx = null;
-            string? oldLabel = null;
-            string captionTitle = "";
-            string? existingBmName = null;
-
-            if (FigureGroupBuilder.TryFindGroupedCaptionParagraph(p, out var groupedCapPara) && groupedCapPara is not null)
+            for (int subIdx = 0; subIdx < qualEls.Count; subIdx++)
             {
-                isAlreadyGrouped = true;
-                hasCaption = true;
-                captionPara = groupedCapPara;
-                if (paraToIdx.TryGetValue(groupedCapPara, out int gIdx))
-                {
-                    resolvedCaptionIdx = gIdx;
-                    captionStyle = bodyStyles[gIdx];
-                    captionParagraphIndices.Add(gIdx);
-                }
+                var figEl = qualEls[subIdx];
+                seqInChapterOrDoc++;
+                int chapDisplay = currentChapter > 0 ? currentChapter : 1;
+                string expectedLabel = config.IncludeChapterNumber
+                    ? $"{config.LabelPrefix}{chapDisplay}{config.ChapterSeparator}{seqInChapterOrDoc}"
+                    : $"{config.LabelPrefix}{seqInChapterOrDoc}";
 
-                var candFields = FieldBuilder.ParseFields(groupedCapPara);
-                var candText = OpenXmlHelpers.GetParagraphPlainText(groupedCapPara).Trim();
-                bool hasSeq = candFields.Any(f => f.FieldType == ParsedFieldType.Seq);
-                isManualCaption = !hasSeq;
+                Paragraph? captionPara = null;
+                EffectiveParagraphStyle? captionStyle = null;
+                bool hasCaption = false;
+                bool isManualCaption = false;
+                bool needsSeqCacheSync = false;
+                bool isAlreadyGrouped = false;
+                bool canBeGrouped = false;
+                bool hasEmptyGapToCaption = false;
+                int? resolvedCaptionIdx = null;
+                string? oldLabel = null;
+                string captionTitle = "";
+                string? existingBmName = null;
 
-                var m = ManualCaptionRegex.Match(candText);
-                if (m.Success)
+                if (FigureGroupBuilder.TryFindGroupedCaptionOnElement(figEl, config.CaptionStyleId, out var groupedCapPara) &&
+                    groupedCapPara is not null)
                 {
-                    oldLabel = $"{m.Groups["prefix"].Value} {OpenXmlHelpers.NormalizeDigits(m.Groups["num"].Value)}".Trim();
-                    captionTitle = m.Groups["title"].Value.Trim();
-                }
-                else
-                {
-                    captionTitle = candText;
-                }
-
-                existingBmName = groupedCapPara.Descendants<BookmarkStart>()
-                    .Select(b => b.Name?.Value)
-                    .FirstOrDefault(n => !string.IsNullOrEmpty(n) && n.StartsWith("_Ref", StringComparison.Ordinal));
-
-                if (hasSeq)
-                {
-                    var normOld = oldLabel is not null ? NormalizeLabelForCompare(oldLabel) : "";
-                    var normExp = NormalizeLabelForCompare(expectedLabel);
-                    if (existingBmName is null || !string.Equals(normOld, normExp, StringComparison.Ordinal))
+                    isAlreadyGrouped = true;
+                    hasCaption = true;
+                    captionPara = groupedCapPara;
+                    if (paraToIdx.TryGetValue(groupedCapPara, out int gIdx))
                     {
-                        needsSeqCacheSync = true;
-                    }
-                }
-            }
-            else
-            {
-                canBeGrouped = FigureGroupBuilder.CanGroupFigureDrawing(p);
-
-                int adjIdx = captionAbove ? i - 1 : i + 1;
-                if (!captionAbove && prot.HasBehindTextOrNoWrapDrawing &&
-                    floatingZones is not null &&
-                    floatingZones.LastSpacerParagraphIndexBelow.TryGetValue(i, out int lastSpacer) &&
-                    lastSpacer > i && lastSpacer + 1 < bodyParagraphs.Count)
-                {
-                    adjIdx = lastSpacer + 1;
-                }
-                else if (!captionAbove && adjIdx >= 0 && adjIdx < bodyParagraphs.Count &&
-                         OpenXmlHelpers.IsEmptyParagraph(bodyParagraphs[adjIdx]) &&
-                         prot.HasBehindTextOrNoWrapDrawing)
-                {
-                    int scan = adjIdx;
-                    while (scan < bodyParagraphs.Count && OpenXmlHelpers.IsEmptyParagraph(bodyParagraphs[scan]))
-                        scan++;
-                    if (scan < bodyParagraphs.Count)
-                        adjIdx = scan;
-                }
-                else if (!captionAbove && prot.HasSideWrapFloatingDrawing && !prot.HasBehindTextOrNoWrapDrawing)
-                {
-                    // For side-wrapped figures (Square/Tight/Through), check immediate next first;
-                    // if not a caption, scan across the wrapped text span to find a caption placed below the figure.
-                    bool immediateIsCaption = false;
-                    if (adjIdx >= 0 && adjIdx < bodyParagraphs.Count)
-                    {
-                        var immText = OpenXmlHelpers.GetParagraphPlainText(bodyParagraphs[adjIdx]).Trim();
-                        var immFields = FieldBuilder.ParseFields(bodyParagraphs[adjIdx]);
-                        immediateIsCaption = immFields.Any(f => f.FieldType == ParsedFieldType.Seq) ||
-                                             (ManualCaptionRegex.IsMatch(immText) && immText.Length <= 100 && !immText.Contains("を参照"));
+                        resolvedCaptionIdx = gIdx;
+                        captionStyle = bodyStyles[gIdx];
+                        captionParagraphIndices.Add(gIdx);
                     }
 
-                    if (!immediateIsCaption)
-                    {
-                        int maxScan = i + 1;
-                        if (floatingZones is not null &&
-                            floatingZones.LastSideWrapSpanParagraphIndexBelow.TryGetValue(i, out int spanEnd))
-                        {
-                            maxScan = Math.Min(bodyParagraphs.Count - 1, spanEnd + 2);
-                        }
-                        for (int scan = i + 1; scan <= maxScan && scan < bodyParagraphs.Count; scan++)
-                        {
-                            if (bodyStyles[scan].HeadingLevel.HasValue ||
-                                protections[scan].IsQualifyingFigure(config.MinImageWidthPt, config.MinImageHeightPt))
-                                break;
-                            var sText = OpenXmlHelpers.GetParagraphPlainText(bodyParagraphs[scan]).Trim();
-                            var sFields = FieldBuilder.ParseFields(bodyParagraphs[scan]);
-                            bool sHasSeq = sFields.Any(f => f.FieldType == ParsedFieldType.Seq);
-                            bool sIsCapStyle = bodyStyles[scan].CanonicalStyleKey.Equals("Caption", StringComparison.OrdinalIgnoreCase) ||
-                                               string.Equals(bodyStyles[scan].StyleId, config.CaptionStyleId, StringComparison.OrdinalIgnoreCase);
-                            var sm = ManualCaptionRegex.Match(sText);
-                            if (sHasSeq ||
-                                (sIsCapStyle && !string.IsNullOrWhiteSpace(sText)) ||
-                                (sm.Success && sText.Length <= 100 && !sText.Contains("を参照")))
-                            {
-                                adjIdx = scan;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (adjIdx >= 0 && adjIdx < bodyParagraphs.Count)
-                {
-                    var candidate = bodyParagraphs[adjIdx];
-                    var candStyle = bodyStyles[adjIdx];
-                    var candFields = FieldBuilder.ParseFields(candidate);
-                    var candText = OpenXmlHelpers.GetParagraphPlainText(candidate).Trim();
-
+                    var candFields = FieldBuilder.ParseFields(groupedCapPara);
+                    var candText = OpenXmlHelpers.GetParagraphPlainText(groupedCapPara).Trim();
                     bool hasSeq = candFields.Any(f => f.FieldType == ParsedFieldType.Seq);
-                    bool isCaptionStyle = candStyle.CanonicalStyleKey.Equals("Caption", StringComparison.OrdinalIgnoreCase) ||
-                                          string.Equals(candStyle.StyleId, config.CaptionStyleId, StringComparison.OrdinalIgnoreCase);
+                    isManualCaption = !hasSeq;
 
-                    if (hasSeq || (isCaptionStyle && !protections[adjIdx].IsQualifyingFigure(config.MinImageWidthPt, config.MinImageHeightPt) && !string.IsNullOrWhiteSpace(candText)))
+                    var m = ManualCaptionRegex.Match(candText);
+                    if (m.Success)
                     {
-                        hasCaption = true;
-                        captionPara = candidate;
-                        captionStyle = candStyle;
-                        resolvedCaptionIdx = adjIdx;
-                        isManualCaption = !hasSeq;
-                        captionParagraphIndices.Add(adjIdx);
-
-                        var m = ManualCaptionRegex.Match(candText);
-                        if (m.Success)
-                        {
-                            oldLabel = $"{m.Groups["prefix"].Value} {OpenXmlHelpers.NormalizeDigits(m.Groups["num"].Value)}".Trim();
-                            captionTitle = m.Groups["title"].Value.Trim();
-                        }
-                        else
-                        {
-                            captionTitle = candText;
-                        }
-
-                        existingBmName = candidate.Descendants<BookmarkStart>()
-                            .Select(b => b.Name?.Value)
-                            .FirstOrDefault(n => !string.IsNullOrEmpty(n) && n.StartsWith("_Ref", StringComparison.Ordinal));
-
-                        if (hasSeq)
-                        {
-                            var normOld = oldLabel is not null ? NormalizeLabelForCompare(oldLabel) : "";
-                            var normExp = NormalizeLabelForCompare(expectedLabel);
-                            if (existingBmName is null || !string.Equals(normOld, normExp, StringComparison.Ordinal))
-                            {
-                                needsSeqCacheSync = true;
-                            }
-                        }
+                        oldLabel = $"{m.Groups["prefix"].Value} {OpenXmlHelpers.NormalizeDigits(m.Groups["num"].Value)}".Trim();
+                        captionTitle = m.Groups["title"].Value.Trim();
                     }
                     else
                     {
-                        var m = ManualCaptionRegex.Match(candText);
-                        if (m.Success && candText.Length <= 100 && !candText.Contains("を参照"))
+                        captionTitle = candText;
+                    }
+
+                    existingBmName = groupedCapPara.Descendants<BookmarkStart>()
+                        .Select(b => b.Name?.Value)
+                        .FirstOrDefault(n => !string.IsNullOrEmpty(n) && n.StartsWith("_Ref", StringComparison.Ordinal));
+
+                    if (hasSeq)
+                    {
+                        var normOld = oldLabel is not null ? NormalizeLabelForCompare(oldLabel) : "";
+                        var normExp = NormalizeLabelForCompare(expectedLabel);
+                        if (existingBmName is null || !string.Equals(normOld, normExp, StringComparison.Ordinal))
+                        {
+                            needsSeqCacheSync = true;
+                        }
+                    }
+                }
+                else
+                {
+                    canBeGrouped = FigureGroupBuilder.CanGroupFigureElement(p, figEl);
+                    bool checkExternalAdjacent = captionAbove ? (subIdx == 0) : (subIdx == qualEls.Count - 1);
+
+                    int adjIdx = -1;
+                    if (checkExternalAdjacent)
+                    {
+                        adjIdx = captionAbove ? i - 1 : i + 1;
+                        if (!captionAbove && prot.HasBehindTextOrNoWrapDrawing &&
+                            floatingZones is not null &&
+                            floatingZones.LastSpacerParagraphIndexBelow.TryGetValue(i, out int lastSpacer) &&
+                            lastSpacer > i && lastSpacer + 1 < bodyParagraphs.Count)
+                        {
+                            adjIdx = lastSpacer + 1;
+                        }
+                        else if (!captionAbove && adjIdx >= 0 && adjIdx < bodyParagraphs.Count &&
+                                 OpenXmlHelpers.IsEmptyParagraph(bodyParagraphs[adjIdx]) &&
+                                 prot.HasBehindTextOrNoWrapDrawing)
+                        {
+                            int scan = adjIdx;
+                            while (scan < bodyParagraphs.Count && OpenXmlHelpers.IsEmptyParagraph(bodyParagraphs[scan]))
+                                scan++;
+                            if (scan < bodyParagraphs.Count)
+                                adjIdx = scan;
+                        }
+                        else if (!captionAbove && prot.HasSideWrapFloatingDrawing && !prot.HasBehindTextOrNoWrapDrawing)
+                        {
+                            bool immediateIsCaption = false;
+                            if (adjIdx >= 0 && adjIdx < bodyParagraphs.Count)
+                            {
+                                var immText = OpenXmlHelpers.GetParagraphPlainText(bodyParagraphs[adjIdx]).Trim();
+                                var immFields = FieldBuilder.ParseFields(bodyParagraphs[adjIdx]);
+                                immediateIsCaption = immFields.Any(f => f.FieldType == ParsedFieldType.Seq) ||
+                                                     IsLikelyManualFigureCaptionText(immText, out _);
+                            }
+
+                            if (!immediateIsCaption)
+                            {
+                                int maxScan = i + 1;
+                                if (floatingZones is not null &&
+                                    floatingZones.LastSideWrapSpanParagraphIndexBelow.TryGetValue(i, out int spanEnd))
+                                {
+                                    maxScan = Math.Min(bodyParagraphs.Count - 1, spanEnd + 2);
+                                }
+                                for (int scan = i + 1; scan <= maxScan && scan < bodyParagraphs.Count; scan++)
+                                {
+                                    if (bodyStyles[scan].HeadingLevel.HasValue ||
+                                        protections[scan].IsQualifyingFigure(config.MinImageWidthPt, config.MinImageHeightPt))
+                                        break;
+                                    var sText = OpenXmlHelpers.GetParagraphPlainText(bodyParagraphs[scan]).Trim();
+                                    var sFields = FieldBuilder.ParseFields(bodyParagraphs[scan]);
+                                    bool sHasSeq = sFields.Any(f => f.FieldType == ParsedFieldType.Seq);
+                                    bool sIsCapStyle = bodyStyles[scan].CanonicalStyleKey.Equals("Caption", StringComparison.OrdinalIgnoreCase) ||
+                                                       string.Equals(bodyStyles[scan].StyleId, config.CaptionStyleId, StringComparison.OrdinalIgnoreCase);
+                                    if (sHasSeq ||
+                                        (sIsCapStyle && !string.IsNullOrWhiteSpace(sText)) ||
+                                        IsLikelyManualFigureCaptionText(sText, out _))
+                                    {
+                                        adjIdx = scan;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        else if (adjIdx >= 0 && adjIdx < bodyParagraphs.Count &&
+                                 OpenXmlHelpers.IsEmptyParagraph(bodyParagraphs[adjIdx]))
+                        {
+                            // Peek past up to 2 accidental blank paragraphs between inline figure and caption
+                            int dir = captionAbove ? -1 : 1;
+                            int scan = adjIdx;
+                            int emptyCount = 0;
+                            while (scan >= 0 && scan < bodyParagraphs.Count &&
+                                   emptyCount < 2 &&
+                                   OpenXmlHelpers.IsEmptyParagraph(bodyParagraphs[scan]))
+                            {
+                                emptyCount++;
+                                scan += dir;
+                            }
+                            if (scan >= 0 && scan < bodyParagraphs.Count &&
+                                !captionParagraphIndices.Contains(scan) &&
+                                ReferenceEquals(bodyParagraphs[scan].Parent, p.Parent) &&
+                                !bodyStyles[scan].HeadingLevel.HasValue &&
+                                !protections[scan].IsQualifyingFigure(config.MinImageWidthPt, config.MinImageHeightPt))
+                            {
+                                var sText = OpenXmlHelpers.GetParagraphPlainText(bodyParagraphs[scan]).Trim();
+                                var sFields = FieldBuilder.ParseFields(bodyParagraphs[scan]);
+                                bool sHasSeq = sFields.Any(f => f.FieldType == ParsedFieldType.Seq);
+                                bool sIsCapStyle = bodyStyles[scan].CanonicalStyleKey.Equals("Caption", StringComparison.OrdinalIgnoreCase) ||
+                                                   string.Equals(bodyStyles[scan].StyleId, config.CaptionStyleId, StringComparison.OrdinalIgnoreCase);
+                                if (sHasSeq ||
+                                    (sIsCapStyle && !string.IsNullOrWhiteSpace(sText)) ||
+                                    IsLikelyManualFigureCaptionText(sText, out _))
+                                {
+                                    adjIdx = scan;
+                                    hasEmptyGapToCaption = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (adjIdx >= 0 && adjIdx < bodyParagraphs.Count && !captionParagraphIndices.Contains(adjIdx))
+                    {
+                        var candidate = bodyParagraphs[adjIdx];
+                        var candStyle = bodyStyles[adjIdx];
+                        var candFields = FieldBuilder.ParseFields(candidate);
+                        var candText = OpenXmlHelpers.GetParagraphPlainText(candidate).Trim();
+
+                        bool hasSeq = candFields.Any(f => f.FieldType == ParsedFieldType.Seq);
+                        bool isCaptionStyle = candStyle.CanonicalStyleKey.Equals("Caption", StringComparison.OrdinalIgnoreCase) ||
+                                              string.Equals(candStyle.StyleId, config.CaptionStyleId, StringComparison.OrdinalIgnoreCase);
+
+                        if (hasSeq || (isCaptionStyle && !protections[adjIdx].IsQualifyingFigure(config.MinImageWidthPt, config.MinImageHeightPt) && !string.IsNullOrWhiteSpace(candText)))
+                        {
+                            hasCaption = true;
+                            captionPara = candidate;
+                            captionStyle = candStyle;
+                            resolvedCaptionIdx = adjIdx;
+                            isManualCaption = !hasSeq;
+                            captionParagraphIndices.Add(adjIdx);
+
+                            var m = ManualCaptionRegex.Match(candText);
+                            if (m.Success)
+                            {
+                                oldLabel = $"{m.Groups["prefix"].Value} {OpenXmlHelpers.NormalizeDigits(m.Groups["num"].Value)}".Trim();
+                                captionTitle = m.Groups["title"].Value.Trim();
+                            }
+                            else
+                            {
+                                captionTitle = candText;
+                            }
+
+                            existingBmName = candidate.Descendants<BookmarkStart>()
+                                .Select(b => b.Name?.Value)
+                                .FirstOrDefault(n => !string.IsNullOrEmpty(n) && n.StartsWith("_Ref", StringComparison.Ordinal));
+
+                            if (hasSeq)
+                            {
+                                var normOld = oldLabel is not null ? NormalizeLabelForCompare(oldLabel) : "";
+                                var normExp = NormalizeLabelForCompare(expectedLabel);
+                                if (existingBmName is null || !string.Equals(normOld, normExp, StringComparison.Ordinal))
+                                {
+                                    needsSeqCacheSync = true;
+                                }
+                            }
+                        }
+                        else if (IsLikelyManualFigureCaptionText(candText, out var m))
                         {
                             hasCaption = true;
                             isManualCaption = true;
@@ -327,104 +408,121 @@ public sealed class CaptionAndCrossRefResolver
                         }
                     }
                 }
-            }
 
-            string bmName = existingBmName ?? $"_RefDocxLinter{nextRefSeq++:D4}";
-            while (existingBmName is null && existingBookmarks.ContainsKey(bmName))
-            {
-                bmName = $"_RefDocxLinter{nextRefSeq++:D4}";
-            }
-
-            var entry = new FigureMapEntry
-            {
-                FigureParagraphIndex = i + 1,
-                CaptionParagraphIndex = resolvedCaptionIdx.HasValue ? resolvedCaptionIdx.Value + 1 : null,
-                OldLabel = oldLabel,
-                NewLabel = expectedLabel,
-                BookmarkName = bmName,
-                CaptionTitle = string.IsNullOrWhiteSpace(captionTitle) ? "[タイトルを入力]" : captionTitle,
-                HasCaption = hasCaption,
-                IsManualCaption = isManualCaption,
-                ChapterNumber = chapDisplay.ToString(CultureInfo.InvariantCulture),
-                SequenceInChapterOrDoc = seqInChapterOrDoc
-            };
-
-            bool isFloatingOnly = prot.HasFloatingDrawing && !prot.HasInlineDrawing;
-            bool needsWrapTopAndBottom = config.PreventBehindTextOverlap &&
-                                         floatingZones?.ParagraphsNeedingWrapConversion.Contains(i) == true;
-            bool needsInlineExactFix = config.FixInlineExactLineSpacing &&
-                                       prot.HasInlineDrawing &&
-                                       string.Equals(st.LineRule, "exact", StringComparison.OrdinalIgnoreCase) &&
-                                       OpenXmlHelpers.PointsToTwips(prot.MaxImageHeightPt) > (st.LineSpacingTwips ?? 240);
-
-            int insertAfterParaIdx = i + 1;
-            bool needsSideWrapClearBreak = false;
-            if (!captionAbove &&
-                !(needsWrapTopAndBottom && config.AutoFixBehindTextOverlap) &&
-                floatingZones is not null)
-            {
-                if (prot.HasSideWrapFloatingDrawing && !prot.HasBehindTextOrNoWrapDrawing &&
-                    floatingZones.LastSideWrapSpanParagraphIndexBelow.TryGetValue(i, out int sideEnd))
+                string bmName = existingBmName ?? $"_RefDocxLinter{nextRefSeq++:D4}";
+                while (existingBmName is null && existingBookmarks.ContainsKey(bmName))
                 {
-                    insertAfterParaIdx = sideEnd + 1;
-                    needsSideWrapClearBreak = !hasCaption && floatingZones.SideWrapParagraphsNeedingClearBreak.Contains(i);
+                    bmName = $"_RefDocxLinter{nextRefSeq++:D4}";
                 }
-                else if (floatingZones.LastSpacerParagraphIndexBelow.TryGetValue(i, out int spacerEnd) &&
-                         spacerEnd > i)
+
+                var entry = new FigureMapEntry
                 {
-                    insertAfterParaIdx = spacerEnd + 1;
+                    FigureParagraphIndex = i + 1,
+                    CaptionParagraphIndex = resolvedCaptionIdx.HasValue ? resolvedCaptionIdx.Value + 1 : null,
+                    OldLabel = oldLabel,
+                    NewLabel = expectedLabel,
+                    BookmarkName = bmName,
+                    CaptionTitle = string.IsNullOrWhiteSpace(captionTitle) ? "[タイトルを入力]" : captionTitle,
+                    HasCaption = hasCaption,
+                    IsManualCaption = isManualCaption,
+                    ChapterNumber = chapDisplay.ToString(CultureInfo.InvariantCulture),
+                    SequenceInChapterOrDoc = seqInChapterOrDoc
+                };
+
+                bool isFloatingOnly = prot.HasFloatingDrawing && !prot.HasInlineDrawing;
+                bool needsWrapTopAndBottom = subIdx == 0 &&
+                                             config.PreventBehindTextOverlap &&
+                                             floatingZones?.ParagraphsNeedingWrapConversion.Contains(i) == true;
+                bool needsInlineExactFix = subIdx == 0 &&
+                                           config.FixInlineExactLineSpacing &&
+                                           prot.HasInlineDrawing &&
+                                           string.Equals(st.LineRule, "exact", StringComparison.OrdinalIgnoreCase) &&
+                                           OpenXmlHelpers.PointsToTwips(prot.MaxImageHeightPt) > (st.LineSpacingTwips ?? 240);
+
+                int insertAfterParaIdx = i + 1;
+                bool needsSideWrapClearBreak = false;
+                if (!captionAbove &&
+                    subIdx == qualEls.Count - 1 &&
+                    !(needsWrapTopAndBottom && config.AutoFixBehindTextOverlap) &&
+                    floatingZones is not null)
+                {
+                    if (prot.HasSideWrapFloatingDrawing && !prot.HasBehindTextOrNoWrapDrawing &&
+                        floatingZones.LastSideWrapSpanParagraphIndexBelow.TryGetValue(i, out int sideEnd))
+                    {
+                        insertAfterParaIdx = sideEnd + 1;
+                        needsSideWrapClearBreak = !hasCaption && floatingZones.SideWrapParagraphsNeedingClearBreak.Contains(i);
+                    }
+                    else if (floatingZones.LastSpacerParagraphIndexBelow.TryGetValue(i, out int spacerEnd) &&
+                             spacerEnd > i)
+                    {
+                        insertAfterParaIdx = spacerEnd + 1;
+                    }
                 }
-            }
 
-            bool needsGrouping = config.GroupFigureWithCaption &&
-                                 hasCaption &&
-                                 !isAlreadyGrouped &&
-                                 canBeGrouped &&
-                                 !isManualCaption &&
-                                 !needsSeqCacheSync;
+                bool needsGrouping = config.GroupFigureWithCaption &&
+                                     hasCaption &&
+                                     !isAlreadyGrouped &&
+                                     canBeGrouped &&
+                                     !isManualCaption &&
+                                     !needsSeqCacheSync;
 
-            bool willBeGrouped = isAlreadyGrouped ||
-                                 (config.GroupFigureWithCaption && config.AutoFixGroupFigureWithCaption && canBeGrouped);
+                bool willBeGrouped = isAlreadyGrouped ||
+                                     (config.GroupFigureWithCaption && config.AutoFixGroupFigureWithCaption && canBeGrouped);
 
-            bool needsAlign = isFloatingOnly
-                ? (captionStyle is not null && !string.Equals(captionStyle.Justification, config.Alignment, StringComparison.OrdinalIgnoreCase))
-                : (!string.Equals(st.Justification, config.Alignment, StringComparison.OrdinalIgnoreCase) ||
-                   (captionStyle is not null && !string.Equals(captionStyle.Justification, config.Alignment, StringComparison.OrdinalIgnoreCase)));
-            bool needsKeepNext = !willBeGrouped &&
-                                 config.RequireKeepWithNext &&
-                                 ((!captionAbove && !isFloatingOnly && !st.KeepNext) || (captionAbove && captionStyle is not null && !captionStyle.KeepNext));
+                bool singleFloatConvertsToInline = config.PreventBehindTextOverlap &&
+                                                   config.AutoFixBehindTextOverlap &&
+                                                   prot.FloatingAnchorCount == 1 &&
+                                                   (prot.HasFrontNoWrapDrawing ||
+                                                    prot.HasBehindDocDrawing ||
+                                                    prot.HasTopBottomWrapDrawing ||
+                                                    prot.HasSideWrapFloatingDrawing);
 
-            result.Figures.Add(new FigureContext
-            {
-                Entry = entry,
-                FigureParagraph = p,
-                CaptionParagraph = captionPara,
-                FigureStyle = st,
-                CaptionStyle = captionStyle,
-                NeedsAlignmentFix = needsAlign,
-                NeedsKeepNextFix = needsKeepNext,
-                NeedsWrapTopAndBottomFix = needsWrapTopAndBottom,
-                NeedsInlineExactLineSpacingFix = needsInlineExactFix,
-                NeedsSideWrapClearBreakBeforeCaption = needsSideWrapClearBreak,
-                NeedsExistingSeqCacheSync = needsSeqCacheSync,
-                IsFloatingOnlyFigure = isFloatingOnly,
-                IsAlreadyGrouped = isAlreadyGrouped,
-                CanBeGrouped = canBeGrouped,
-                NeedsGroupingWithExistingCaption = needsGrouping,
-                InsertCaptionAfterParagraphIndex = insertAfterParaIdx
-            });
+                bool needsAlign = isFloatingOnly
+                    ? (captionStyle is not null && !string.Equals(captionStyle.Justification, config.Alignment, StringComparison.OrdinalIgnoreCase))
+                    : (!string.Equals(st.Justification, config.Alignment, StringComparison.OrdinalIgnoreCase) ||
+                       (captionStyle is not null && !string.Equals(captionStyle.Justification, config.Alignment, StringComparison.OrdinalIgnoreCase)));
+                bool needsKeepNext = !willBeGrouped &&
+                                     config.RequireKeepWithNext &&
+                                     hasCaption &&
+                                     (hasEmptyGapToCaption ||
+                                      (captionAbove
+                                          ? (captionStyle is not null && !captionStyle.KeepNext)
+                                          : ((!isFloatingOnly || singleFloatConvertsToInline) && !st.KeepNext)));
 
-            figureByBookmark[bmName] = entry;
-            if (!string.IsNullOrEmpty(oldLabel))
-            {
-                var normOld = NormalizeNumberKey(oldLabel);
-                if (!string.IsNullOrEmpty(normOld) && !figureByNormalizedOldNum.ContainsKey(normOld))
-                    figureByNormalizedOldNum[normOld] = entry;
-            }
-            var normNew = NormalizeNumberKey(expectedLabel);
-            if (!string.IsNullOrEmpty(normNew))
-            {
-                figureByNormalizedOldNum.TryAdd(normNew, entry);
+                result.Figures.Add(new FigureContext
+                {
+                    Entry = entry,
+                    FigureParagraph = p,
+                    CaptionParagraph = captionPara,
+                    FigureStyle = st,
+                    CaptionStyle = captionStyle,
+                    NeedsAlignmentFix = needsAlign,
+                    NeedsKeepNextFix = needsKeepNext,
+                    NeedsWrapTopAndBottomFix = needsWrapTopAndBottom,
+                    NeedsInlineExactLineSpacingFix = needsInlineExactFix,
+                    NeedsSideWrapClearBreakBeforeCaption = needsSideWrapClearBreak,
+                    NeedsExistingSeqCacheSync = needsSeqCacheSync,
+                    IsFloatingOnlyFigure = isFloatingOnly,
+                    IsAlreadyGrouped = isAlreadyGrouped,
+                    CanBeGrouped = canBeGrouped,
+                    NeedsGroupingWithExistingCaption = needsGrouping,
+                    InsertCaptionAfterParagraphIndex = insertAfterParaIdx,
+                    DrawingSubIndex = subIdx,
+                    TotalFiguresInParagraph = qualEls.Count
+                });
+
+                figureByBookmark[bmName] = entry;
+                if (!string.IsNullOrEmpty(oldLabel))
+                {
+                    var normOld = NormalizeNumberKey(oldLabel);
+                    if (!string.IsNullOrEmpty(normOld) && !figureByNormalizedOldNum.ContainsKey(normOld))
+                        figureByNormalizedOldNum[normOld] = entry;
+                }
+                var normNew = NormalizeNumberKey(expectedLabel);
+                if (!string.IsNullOrEmpty(normNew))
+                {
+                    figureByNormalizedOldNum.TryAdd(normNew, entry);
+                }
             }
         }
 

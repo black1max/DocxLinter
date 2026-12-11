@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="出力完了 - DocxLinter"
         Icon="pack://application:,,,/Assets/app.ico"
-        Width="520" Height="270"
+        Width="560" Height="270"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         FontFamily="Yu Gothic UI, Meiryo UI, Segoe UI"

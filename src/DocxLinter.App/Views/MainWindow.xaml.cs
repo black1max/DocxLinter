@@ -14,6 +14,11 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         ViewModel.OutputCompleted += OnOutputCompleted;
+        ViewModel.RequestOpenAuditLog += path =>
+        {
+            var viewer = new AuditLogViewerWindow(path) { Owner = this };
+            viewer.ShowDialog();
+        };
     }
 
     private void Window_Loaded(object sender, RoutedEventArgs e)

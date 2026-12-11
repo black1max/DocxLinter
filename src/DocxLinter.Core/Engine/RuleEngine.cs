@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
 using DocxLinter.Core.Models;
@@ -42,8 +43,10 @@ public sealed class RuleEngine
         var numbering = new NumberingResolver(mainPart);
         var styleResolver = new StyleHierarchyResolver(mainPart, numbering);
 
-        // Single-pass indexing of body paragraphs
-        var bodyParagraphs = body.Descendants<Paragraph>().ToList();
+        // Single-pass indexing of body paragraphs (excluding mc:Fallback ghost paragraphs)
+        var bodyParagraphs = body.Descendants<Paragraph>()
+            .Where(p => !p.Ancestors<AlternateContentFallback>().Any())
+            .ToList();
         var bodyStyles = new List<EffectiveParagraphStyle>(bodyParagraphs.Count);
         var bodyProtections = new List<ParagraphProtectionInfo>(bodyParagraphs.Count);
         var usedStyleIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1224,6 +1227,8 @@ public sealed class RuleEngine
                     {
                         Kind = FixKind.InsertMissingFigureCaption,
                         IntParam1 = fig.InsertCaptionAfterParagraphIndex,
+                        IntParam2 = fig.DrawingSubIndex,
+                        IntParam3 = fig.TotalFiguresInParagraph,
                         StringParam1 = e.NewLabel,
                         StringParam2 = e.BookmarkName,
                         StringParam3 = e.CaptionTitle,
@@ -1260,6 +1265,8 @@ public sealed class RuleEngine
                     {
                         Kind = FixKind.ConvertManualCaptionToField,
                         IntParam1 = e.FigureParagraphIndex,
+                        IntParam2 = fig.DrawingSubIndex,
+                        IntParam3 = fig.TotalFiguresInParagraph,
                         StringParam1 = e.NewLabel,
                         StringParam2 = e.BookmarkName,
                         StringParam3 = e.CaptionTitle,
@@ -1294,7 +1301,9 @@ public sealed class RuleEngine
                     Fix = new FixDescriptor
                     {
                         Kind = FixKind.GroupFigureAndExistingCaption,
-                        IntParam1 = e.CaptionParagraphIndex ?? 0
+                        IntParam1 = e.CaptionParagraphIndex ?? 0,
+                        IntParam2 = fig.DrawingSubIndex,
+                        IntParam3 = fig.TotalFiguresInParagraph
                     }
                 });
             }
@@ -1975,7 +1984,9 @@ public sealed class RuleEngine
             .GroupBy(d => d.ParagraphIndex)
             .ToDictionary(g => g.Key, g => g.Count());
 
-        var figByPara = figRes.Figures.ToDictionary(f => f.Entry.FigureParagraphIndex, f => f.Entry);
+        var figByPara = figRes.Figures
+            .GroupBy(f => f.Entry.FigureParagraphIndex)
+            .ToDictionary(g => g.Key, g => g.Select(f => f.Entry).ToList());
         var tblByAnchor = tblRes.Tables
             .GroupBy(t => t.AnchorParagraphIndex)
             .ToDictionary(g => g.Key, g => g.ToList());
@@ -2019,21 +2030,24 @@ public sealed class RuleEngine
                 stack.Peek().Children.Add(node);
                 stack.Push(node);
             }
-            else if (figByPara.TryGetValue(pNum, out var figEntry))
+            else if (figByPara.TryGetValue(pNum, out var figEntries))
             {
-                int capViol = figEntry.CaptionParagraphIndex.HasValue
-                    ? violationCountByPara.GetValueOrDefault(figEntry.CaptionParagraphIndex.Value, 0)
-                    : 0;
-
-                var figNode = new DocumentOutlineNode
+                foreach (var figEntry in figEntries)
                 {
-                    Title = $"[図] {figEntry.NewLabel} {(figEntry.CaptionTitle == "[タイトルを入力]" ? "" : figEntry.CaptionTitle)}".Trim(),
-                    Kind = OutlineNodeKind.Figure,
-                    HeadingLevel = 99,
-                    ParagraphIndex = pNum,
-                    ViolationCount = pViolations + capViol
-                };
-                stack.Peek().Children.Add(figNode);
+                    int capViol = figEntry.CaptionParagraphIndex.HasValue
+                        ? violationCountByPara.GetValueOrDefault(figEntry.CaptionParagraphIndex.Value, 0)
+                        : 0;
+
+                    var figNode = new DocumentOutlineNode
+                    {
+                        Title = $"[図] {figEntry.NewLabel} {(figEntry.CaptionTitle == "[タイトルを入力]" ? "" : figEntry.CaptionTitle)}".Trim(),
+                        Kind = OutlineNodeKind.Figure,
+                        HeadingLevel = 99,
+                        ParagraphIndex = pNum,
+                        ViolationCount = pViolations + capViol
+                    };
+                    stack.Peek().Children.Add(figNode);
+                }
             }
             else if (pViolations > 0)
             {

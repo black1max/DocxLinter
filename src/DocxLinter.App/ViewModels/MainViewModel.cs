@@ -91,9 +91,13 @@ public sealed partial class MainViewModel : ObservableObject
     private string? _lastOutputPath;
 
     [ObservableProperty]
+    private string? _lastAuditLogPath;
+
+    [ObservableProperty]
     private string _statusText = "ステータス: 待機中 (.docx ファイルをドラッグ＆ドロップまたは「ファイル追加」してください)";
 
     public event Action<IReadOnlyList<WriteResult>>? OutputCompleted;
+    public event Action<string>? RequestOpenAuditLog;
 
     public bool HasSelectedFile => !string.IsNullOrEmpty(SelectedFile);
     public bool HasLoadedFiles => LoadedFiles.Count > 0;
@@ -536,11 +540,13 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 var r = outputs[0];
                 LastOutputPath = r.OutputPath;
+                LastAuditLogPath = r.AuditLogPath;
                 StatusText = $"ステータス: 出力完了 -> {Path.GetFileName(r.OutputPath)} (適用 {r.AppliedCount} 件 / XML検証エラー {r.ValidationErrorCount} 件)";
             }
             else if (outputs.Count > 1)
             {
                 LastOutputPath = outputs[0].OutputPath;
+                LastAuditLogPath = outputs.FirstOrDefault(o => !string.IsNullOrEmpty(o.AuditLogPath))?.AuditLogPath;
                 StatusText = $"ステータス: {outputs.Count} ファイルの一括出力が完了しました。";
             }
 
@@ -558,6 +564,17 @@ public sealed partial class MainViewModel : ObservableObject
         {
             IsBusy = false;
         }
+    }
+
+    [RelayCommand]
+    private void OpenLastAuditLog()
+    {
+        if (string.IsNullOrEmpty(LastAuditLogPath) || !File.Exists(LastAuditLogPath))
+        {
+            StatusText = "ステータス: まだ監査ログがありません。";
+            return;
+        }
+        RequestOpenAuditLog?.Invoke(LastAuditLogPath);
     }
 
     [RelayCommand]
